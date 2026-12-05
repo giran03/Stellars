@@ -1,6 +1,6 @@
 [package]
 name = "stellars"
-version = "1.0.5"
+version = "1.0.6"
 description = "Stellars — Lightweight Rust + Tauri Multi-Bus Audio Router & DSP Mixer"
 authors = ["Stellars"]
 edition = "2021"
