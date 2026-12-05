@@ -11,15 +11,29 @@ All notable changes to Stellars are recorded here, newest version first.
 
 ---
 
-## [1.0.5] - in development
+## [1.0.5] - 2026-12-05
 
 ### Added
 
+- Global hotkeys (Settings → Shortcuts) that work even while Stellars is closed to the system tray: mute/unmute microphone, mute/unmute all channels, switch to the next scene, and adjust ChatMix balance up or down.
+- Per-app volume sliders (`0%–150%`) in App routing, with double-click on the percentage to type an exact value.
+- List / Icon-only view toggle in App routing: Icon-only mode shows a compact app grid with bus badges (click to cycle bus) and a right-click volume popover.
+- Per-channel Stereo Pan control, Test Sound (pink noise) toggle, and Microphone Sidetone level in the channel chain and Diagnostics.
+- Window size, position, and maximized state are remembered across tray close and reopen.
+
 ### Changed
+
+- Opening and closing Stellars from the system tray is much faster: closing or minimizing to tray hides the window immediately while tearing down the background web view, and reopening hydrates cached layout/settings on the first frame.
+- Audio device hot-plug detection, automatic scene switching, Windows volume sync, and tray icon mute badges now react immediately to system events instead of polling on timers.
 
 ### Fixed
 
+- Minimizing to tray now closes the background web view just like the close button, keeping background memory low.
+- Reopening Stellars immediately after closing to tray no longer risks a blank or uninitialized window.
+
 ### Removed
+
+- Redundant microphone monitor playback button next to the microphone input selector (the toggle remains in the channel action buttons).
 
 ---
 

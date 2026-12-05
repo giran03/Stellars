@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCachedAppSettings, saveCachedAppSettings } from "./routerCache";
 
 export type CloseBehavior = "tray" | "quit";
 export type InterfaceMode = "simple" | "advanced";
@@ -52,7 +53,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
 
 const STORAGE_KEY = "stellars-app-settings";
 
-export const appSettings = $state<AppSettings>({ ...DEFAULT_APP_SETTINGS });
+export const appSettings = $state<AppSettings>(
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+    ? { ...DEFAULT_APP_SETTINGS, ...(getCachedAppSettings() ?? {}) }
+    : { ...DEFAULT_APP_SETTINGS }
+);
 
 export const isNativeApp = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -63,11 +68,16 @@ function assign(next: Partial<AppSettings>) {
 
 /** Reflects settings that are purely presentational onto the document. */
 export function applyPresentationSettings() {
+  if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.dataset.tooltips = appSettings.showTooltips ? "on" : "off";
   root.dataset.motion = appSettings.reduceMotion ? "reduced" : "full";
   root.dataset.compact = appSettings.compactMode ? "on" : "off";
   root.dataset.mode = appSettings.interfaceMode;
+}
+
+if (isNativeApp()) {
+  applyPresentationSettings();
 }
 
 function readLocal(): Partial<AppSettings> {
@@ -91,6 +101,7 @@ export async function loadAppSettings(): Promise<void> {
   if (isNativeApp()) {
     try {
       assign(await invoke<AppSettings>("get_app_settings"));
+      saveCachedAppSettings(appSettings);
     } catch (err) {
       console.error("Could not load app settings:", err);
     }
@@ -114,6 +125,7 @@ export async function updateAppSettings(patch: Partial<AppSettings>): Promise<vo
   }
   try {
     assign(await invoke<AppSettings>("set_app_settings", { settings: { ...appSettings } }));
+    saveCachedAppSettings(appSettings);
   } catch (err) {
     assign(previous);
     applyPresentationSettings();

@@ -4,6 +4,7 @@
   import AppIcon from './AppIcon.svelte';
   import { onMount, untrack, type Snippet } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
   import { masonry } from "../masonry";
   import StudioIcon from "./StudioIcon.svelte";
   import DevicePickerModal from "./DevicePickerModal.svelte";
@@ -29,7 +30,7 @@
   import ModeSwitch from "./ModeSwitch.svelte";
   import FinePresetBar from "./FinePresetBar.svelte";
   import QuickSetup from "./QuickSetup.svelte";
-  import { appSettings } from "../appSettings.svelte";
+  import { appSettings, isNativeApp } from "../appSettings.svelte";
   import { applyBundleToConfig, readAllSections, type SectionBundle, type SectionId } from "../finePresets";
   import CategoryAppsModal from "./CategoryAppsModal.svelte";
 
@@ -147,6 +148,48 @@
   } | null = null;
   let processSearch: string = $state("");
   let poolTab: "unrouted" | "all" | "rules" = $state("all");
+  const ROUTING_VIEW_KEY = "stellars-routing-view";
+  let poolView: "list" | "icons" = $state(
+    typeof localStorage !== "undefined" && localStorage.getItem(ROUTING_VIEW_KEY) === "icons"
+      ? "icons"
+      : "list"
+  );
+  function setPoolView(next: "list" | "icons") {
+    poolView = next;
+    try { localStorage.setItem(ROUTING_VIEW_KEY, next); } catch {}
+  }
+  function cycleProcessBus(proc: ActiveAudioProcess, current: PlaybackBusId) {
+    const idx = PLAYBACK_BUSES.indexOf(current);
+    const next = PLAYBACK_BUSES[(idx + 1) % PLAYBACK_BUSES.length];
+    routeSelection(proc, next);
+  }
+  let iconVolumeMenu: { proc: ActiveAudioProcess; x: number; y: number } | null = $state(null);
+  function openIconVolumeMenu(e: MouseEvent, proc: ActiveAudioProcess) {
+    e.preventDefault();
+    e.stopPropagation();
+    const x = Math.min(e.clientX, window.innerWidth - 230);
+    const y = Math.min(e.clientY, window.innerHeight - 130);
+    iconVolumeMenu = { proc, x: Math.max(8, x), y: Math.max(8, y) };
+  }
+  $effect(() => {
+    if (!iconVolumeMenu) return;
+    const close = (ev: Event) => {
+      if (ev instanceof KeyboardEvent && ev.key !== "Escape") return;
+      iconVolumeMenu = null;
+    };
+    const onPointerDown = (ev: PointerEvent) => {
+      if ((ev.target as HTMLElement | null)?.closest(".app-volume-popover")) return;
+      iconVolumeMenu = null;
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  });
   let categoryModalBus: PlaybackBusId | null = $state(null);
 
   function triggerDropFeedback(pid: number, target: PlaybackBusId | "unroute") {
@@ -729,8 +772,25 @@
     config.masterOutputDeviceId;
     if (!hardwareMode) return;
     void readHardwareVolume();
-    const timer = setInterval(() => { if (!document.hidden) void readHardwareVolume(); }, 500);
-    return () => clearInterval(timer);
+    if (!isNativeApp()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ volume?: number } | number>("hardware-volume-changed", (event) => {
+      if (hwDragging || hwBusy) return;
+      const vol = typeof event.payload === "number" ? event.payload : event.payload?.volume;
+      if (typeof vol === "number" && Number.isFinite(vol)) {
+        hwVolume = Math.max(0, Math.min(1, vol));
+      }
+    })
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   });
 
   function handleMasterWheel(e: WheelEvent) {
@@ -821,17 +881,6 @@
                   <span class="channel-mic-dot"></span>
                   <span class="channel-mic-text">{endpointLabel(config.physicalMicDeviceId, 'Default microphone')}</span>
                   <StudioIcon name="swap" size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="channel-mic-monitor-btn"
-                  class:active={config.micToMonitor}
-                  aria-pressed={config.micToMonitor}
-                  aria-label={config.micToMonitor ? "Stop playback of mic audio to monitor output" : "Playback mic audio to monitor output (Headphones)"}
-                  data-tooltip={config.micToMonitor ? "Mic monitoring ON · Playing to monitor output (Headphones). Click to mute." : "Playback mic audio to monitor output (Headphones)"}
-                  onclick={e => { e.stopPropagation(); onToggleMicToMonitor?.(); }}
-                >
-                  <StudioIcon name="headphones" size={15} />
                 </button>
               </div>
               {#if draggedProc !== null}
@@ -1068,7 +1117,31 @@
   </section>
 
   <section id="routing" class="routing panel" aria-label="App routing" ondragover={e=>{if(draggedProc){e.preventDefault();dragOverTarget='unroute';}}} ondrop={e=>{e.preventDefault();handleDropToUnroute();}} class:unroute-target={dragOverTarget==='unroute'}>
-    <div class="routing-heading"><h2>App routing</h2><span class="count-badge">{processes.length}</span><button class="icon-button" aria-label="Refresh audio apps" onclick={onRefreshProcesses}><StudioIcon name="reset" size={16}/></button></div>
+    <div class="routing-heading">
+      <h2>App routing</h2>
+      <span class="count-badge">{processes.length}</span>
+      <div class="routing-heading-actions">
+        <div class="routing-view-group" role="group" aria-label="App view mode">
+          <button
+            type="button"
+            class:on={poolView === 'list'}
+            aria-pressed={poolView === 'list'}
+            aria-label="List view"
+            data-tooltip="List view"
+            onclick={() => setPoolView('list')}
+          ><StudioIcon name="list" size={13} /></button>
+          <button
+            type="button"
+            class:on={poolView === 'icons'}
+            aria-pressed={poolView === 'icons'}
+            aria-label="Icon-only view"
+            data-tooltip="Icon-only view"
+            onclick={() => setPoolView('icons')}
+          ><StudioIcon name="grid" size={13} /></button>
+        </div>
+        <button class="icon-button" aria-label="Refresh audio apps" data-tooltip="Refresh audio apps" onclick={onRefreshProcesses}><StudioIcon name="reset" size={16}/></button>
+      </div>
+    </div>
     <label class="search"><StudioIcon name="search" size={16}/><input type="search" bind:value={processSearch} aria-label="Search audio apps" placeholder="Find an app or PID…"/></label>
     <div class="filter-row">{#each [{id:'all',name:'All apps'},{id:'unrouted',name:'Auto (Aux)'},{id:'rules',name:'Rules'}] as tab}<button class:filter-active={poolTab===tab.id} aria-pressed={poolTab===tab.id} onclick={()=>poolTab=tab.id as typeof poolTab}>{tab.name}{#if tab.id==='unrouted'}<span>{processes.filter(p=>isAutoAuxProcess(p)).length}</span>{/if}</button>{/each}</div>
     <div class="app-list-wrap">
@@ -1081,8 +1154,8 @@
           </div>
         </div>
       {/if}
-      <div class="app-list">{#if poolTab==='rules'}{#each Object.entries(config.processRoutingRules).filter(([exe])=>exe.toLowerCase().includes(processSearch.toLowerCase())) as [exe,bus]}<div class="app-row rule-row"><StudioIcon name="route" size={17}/><div class="app-details"><strong>{exe}</strong><span>Auto-route · {bus}</span></div><button class="icon-button" aria-label={`Remove ${exe} routing rule`} onclick={()=>onRemoveRoutingRule(exe)}><StudioIcon name="close" size={14}/></button></div>{:else}<div class="empty-state"><strong>No saved routes</strong><p>All apps are currently auto-routed to Aux.</p></div>{/each}
-      {:else}{#each filteredPoolProcesses() as proc (proc.pid)}{@const effectiveBus = proc.assignedBus ?? 'Aux'}<div class="app-row" class:is-being-dragged={draggedProc?.pid===proc.pid} class:just-routed={recentlyRoutedPid===proc.pid} role="group" aria-label={proc.displayName} draggable="true" onpointerdown={e=>onPointerDownProcess(e,proc,'pool')} ondragstart={e=>onDragStartProcess(e,proc,'pool')} ondragend={onDragEndProcess}><AppIcon {proc} size={30} color={BUS_COLORS[effectiveBus]} /><div class="app-details"><strong title={proc.displayName}>{proc.displayName}</strong><span title={proc.exeName}>{proc.exeName} · {proc.pid === 0 ? 'System' : proc.pid}</span>{#if proc.pid !== 0}<label class="app-volume" onpointerdown={e=>e.stopPropagation()} draggable="true" ondragstart={e=>{e.preventDefault();e.stopPropagation();}}><span class="sr-only">{proc.displayName} volume</span><input class="horizontal-range" type="range" min="0" max="1.5" step="0.01" value={appVolume(proc.exeName)} aria-label={`${proc.displayName} volume`} aria-valuetext={volumeLabel(appVolume(proc.exeName))} data-tooltip={`App volume: ${volumeLabel(appVolume(proc.exeName))}. Double-click to reset.`} oninput={e=>onChangeProcessVolume?.(proc.exeName,Number(e.currentTarget.value))} ondblclick={()=>onChangeProcessVolume?.(proc.exeName,1)}/><em>{volumeLabel(appVolume(proc.exeName))}</em></label>{/if}</div><label class="route-select" style={`color:${BUS_COLORS[effectiveBus]}`}><span class="sr-only">Route {proc.displayName}</span><StudioSelect value={effectiveBus} onchange={e=>routeSelection(proc,e.currentTarget.value)}>{#each PLAYBACK_BUSES as bus}<option>{bus}</option>{/each}</StudioSelect><StudioIcon name="down" size={11}/></label></div>{:else}<div class="empty-state"><StudioIcon name="search" size={25}/><strong>{processSearch?'No apps found':'No auto-Aux apps'}</strong><p>{processSearch?'Try another name or executable.':'New audio apps automatically route to Aux.'}</p><button class="quiet-button" onclick={()=>{processSearch='';poolTab='all';}}>Show all apps</button></div>{/each}{/if}</div>
+      <div class="app-list" class:app-list-icons={poolTab !== 'rules' && poolView === 'icons'}>{#if poolTab==='rules'}{#each Object.entries(config.processRoutingRules).filter(([exe])=>exe.toLowerCase().includes(processSearch.toLowerCase())) as [exe,bus]}<div class="app-row rule-row"><StudioIcon name="route" size={17}/><div class="app-details"><strong>{exe}</strong><span>Auto-route · {bus}</span></div><button class="icon-button" aria-label={`Remove ${exe} routing rule`} onclick={()=>onRemoveRoutingRule(exe)}><StudioIcon name="close" size={14}/></button></div>{:else}<div class="empty-state"><strong>No saved routes</strong><p>All apps are currently auto-routed to Aux.</p></div>{/each}
+      {:else}{#each filteredPoolProcesses() as proc (proc.pid)}{@const effectiveBus = proc.assignedBus ?? 'Aux'}{#if poolView === 'icons'}<div class="app-icon-tile" class:is-being-dragged={draggedProc?.pid===proc.pid} class:just-routed={recentlyRoutedPid===proc.pid} role="group" aria-label={proc.displayName} data-tooltip={`${proc.displayName} · ${effectiveBus}${proc.pid !== 0 ? ` · ${volumeLabel(appVolume(proc.exeName))} · Right-click for volume` : ''}`} draggable="true" onpointerdown={e=>onPointerDownProcess(e,proc,'pool')} ondragstart={e=>onDragStartProcess(e,proc,'pool')} ondragend={onDragEndProcess} oncontextmenu={e=>openIconVolumeMenu(e,proc)}><AppIcon {proc} size={32} color={BUS_COLORS[effectiveBus]} /><button type="button" class="app-icon-bus" style={`color:${BUS_COLORS[effectiveBus]}`} aria-label={`${proc.displayName} routed to ${effectiveBus}. Click to cycle bus`} onpointerdown={e=>e.stopPropagation()} onclick={()=>cycleProcessBus(proc,effectiveBus)}>{effectiveBus[0]}</button><span class="app-icon-name">{proc.displayName}</span></div>{:else}<div class="app-row" class:is-being-dragged={draggedProc?.pid===proc.pid} class:just-routed={recentlyRoutedPid===proc.pid} role="group" aria-label={proc.displayName} draggable="true" onpointerdown={e=>onPointerDownProcess(e,proc,'pool')} ondragstart={e=>onDragStartProcess(e,proc,'pool')} ondragend={onDragEndProcess}><AppIcon {proc} size={30} color={BUS_COLORS[effectiveBus]} /><div class="app-details"><strong title={proc.displayName}>{proc.displayName}</strong><span title={proc.exeName}>{proc.exeName} · {proc.pid === 0 ? 'System' : proc.pid}</span>{#if proc.pid !== 0}<label class="app-volume" onpointerdown={e=>e.stopPropagation()} draggable="true" ondragstart={e=>{e.preventDefault();e.stopPropagation();}}><span class="sr-only">{proc.displayName} volume</span><input class="horizontal-range" type="range" min="0" max="1.5" step="0.01" value={appVolume(proc.exeName)} aria-label={`${proc.displayName} volume`} aria-valuetext={volumeLabel(appVolume(proc.exeName))} data-tooltip={`App volume: ${volumeLabel(appVolume(proc.exeName))}. Double-click to reset.`} oninput={e=>onChangeProcessVolume?.(proc.exeName,Number(e.currentTarget.value))} ondblclick={()=>onChangeProcessVolume?.(proc.exeName,1)}/><em onpointerdown={e=>e.stopPropagation()}><EditableValue value={Math.round(appVolume(proc.exeName)*100)} min={0} max={150} step={1} unit="%" label={`${proc.displayName} volume`} display={volumeLabel(appVolume(proc.exeName))} oncommit={v=>onChangeProcessVolume?.(proc.exeName,v/100)}/></em></label>{/if}</div><label class="route-select" style={`color:${BUS_COLORS[effectiveBus]}`}><span class="sr-only">Route {proc.displayName}</span><StudioSelect value={effectiveBus} onchange={e=>routeSelection(proc,e.currentTarget.value)}>{#each PLAYBACK_BUSES as bus}<option>{bus}</option>{/each}</StudioSelect><StudioIcon name="down" size={11}/></label></div>{/if}{:else}<div class="empty-state"><StudioIcon name="search" size={25}/><strong>{processSearch?'No apps found':'No auto-Aux apps'}</strong><p>{processSearch?'Try another name or executable.':'New audio apps automatically route to Aux.'}</p><button class="quiet-button" onclick={()=>{processSearch='';poolTab='all';}}>Show all apps</button></div>{/each}{/if}</div>
     </div>
     <div class="routing-tip"><StudioIcon name="info" size={15}/><p>New apps automatically route to Aux. Drag an app onto a channel or choose a bus to reassign.</p></div><div class="routing-footer"><span><span class="status-dot"></span>{processes.length} apps routed</span><span>{native?'Live sessions':'Preview data'}</span></div>
   </section>
@@ -1131,6 +1204,49 @@
     </div>
   </section>
 </div>
+
+{#if iconVolumeMenu}
+  {@const menuProc = iconVolumeMenu.proc}
+  {@const menuBus = (processes.find((p) => p.pid === menuProc.pid)?.assignedBus ?? menuProc.assignedBus ?? 'Aux') as PlaybackBusId}
+  <div
+    class="app-volume-popover"
+    role="dialog"
+    aria-label={`${menuProc.displayName} volume`}
+    style={`left:${iconVolumeMenu.x}px; top:${iconVolumeMenu.y}px;`}
+  >
+    <div class="app-volume-popover-head">
+      <AppIcon proc={menuProc} size={22} color={BUS_COLORS[menuBus]} />
+      <div class="app-volume-popover-title">
+        <strong>{menuProc.displayName}</strong>
+        <span style={`color:${BUS_COLORS[menuBus]}`}>{menuBus}</span>
+      </div>
+    </div>
+    {#if menuProc.pid === 0}
+      <p class="app-volume-popover-note">System Sounds uses Windows volume.</p>
+    {:else}
+      <label class="app-volume app-volume-popover-slider">
+        <span class="sr-only">{menuProc.displayName} volume</span>
+        <input
+          class="horizontal-range"
+          type="range"
+          min="0"
+          max="1.5"
+          step="0.01"
+          value={appVolume(menuProc.exeName)}
+          aria-label={`${menuProc.displayName} volume`}
+          aria-valuetext={volumeLabel(appVolume(menuProc.exeName))}
+          oninput={e => onChangeProcessVolume?.(menuProc.exeName, Number(e.currentTarget.value))}
+          ondblclick={() => onChangeProcessVolume?.(menuProc.exeName, 1)}
+        />
+        <em><EditableValue value={Math.round(appVolume(menuProc.exeName)*100)} min={0} max={150} step={1} unit="%" label={`${menuProc.displayName} volume`} display={volumeLabel(appVolume(menuProc.exeName))} oncommit={v=>onChangeProcessVolume?.(menuProc.exeName,v/100)}/></em>
+      </label>
+      <div class="app-volume-popover-actions">
+        <button type="button" class="text-button" onclick={() => onChangeProcessVolume?.(menuProc.exeName, 0)}>Mute</button>
+        <button type="button" class="text-button" onclick={() => onChangeProcessVolume?.(menuProc.exeName, 1)}>Reset 100%</button>
+      </div>
+    {/if}
+  </div>
+{/if}
 
 {#if draggedProc}
   {@const activeColor = dragOverTarget === 'unroute' ? '#87ddcf' : dragOverTarget === 'mic-locked' ? '#f0a7c6' : dragOverTarget ? BUS_COLORS[dragOverTarget as BusId] : (draggedProc.assignedBus ? BUS_COLORS[draggedProc.assignedBus] : '#b8a1fa')}

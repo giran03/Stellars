@@ -3,6 +3,9 @@
 </script>
 
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
+  import StudioIcon from "./StudioIcon.svelte";
   import type { BusConfig, BusId, StereoMeterSnapshot } from "../types";
   import { compressorOutputDb, gateOutputDb } from "../dspMath";
 
@@ -13,9 +16,103 @@
     accentColor: string;
     native: boolean;
     onToggle: (stage: StageId) => void;
+    micToMonitor?: boolean;
+    sidetoneGain?: number;
+    testToneBus?: BusId | null;
+    onChangePan?: (bus: BusId, pan: number) => void;
+    onToggleTestTone?: (bus: BusId | null) => void;
+    onToggleSidetone?: () => void;
+    onChangeSidetoneGain?: (gain: number) => void;
   }
 
-  let { bus, config, meter, accentColor, native, onToggle }: Props = $props();
+  let {
+    bus,
+    config,
+    meter,
+    accentColor,
+    native,
+    onToggle,
+    micToMonitor,
+    sidetoneGain,
+    testToneBus,
+    onChangePan,
+    onToggleTestTone,
+    onToggleSidetone,
+    onChangeSidetoneGain,
+  }: Props = $props();
+
+  let localTestBus = $state<BusId | null>(null);
+  let localPanByBus = $state<Partial<Record<BusId, number>>>({});
+  let localSidetone = $state(false);
+  let localSidetoneGain = $state(1);
+
+  const activeTestBus = $derived(testToneBus !== undefined ? testToneBus : localTestBus);
+  const isTesting = $derived(activeTestBus === bus);
+  const panValue = $derived((config as BusConfig & { pan?: number }).pan ?? localPanByBus[bus] ?? 0);
+  const sidetoneOn = $derived(micToMonitor ?? localSidetone);
+  const effectiveSidetoneGain = $derived(sidetoneGain ?? localSidetoneGain);
+
+  function formatPan(pan: number): string {
+    if (Math.abs(pan) < 0.02) return "Center";
+    const pct = Math.round(Math.abs(pan) * 100);
+    return pan < 0 ? `L ${pct}%` : `R ${pct}%`;
+  }
+
+  function setPan(raw: number) {
+    const clamped = Math.max(-1, Math.min(1, raw));
+    const pan = Math.abs(clamped) < 0.02 ? 0 : clamped;
+    if (onChangePan) {
+      onChangePan(bus, pan);
+      return;
+    }
+    localPanByBus = { ...localPanByBus, [bus]: pan };
+    if (native) {
+      void invoke("set_bus_pan", { bus, pan }).catch(() => {});
+    }
+  }
+
+  function toggleTestSound() {
+    const next: BusId | null = isTesting ? null : bus;
+    if (onToggleTestTone) {
+      onToggleTestTone(next);
+      return;
+    }
+    localTestBus = next;
+    if (native) {
+      void invoke("set_test_tone", { bus: next }).catch(() => {});
+    }
+  }
+
+  function toggleSidetone() {
+    if (onToggleSidetone) {
+      onToggleSidetone();
+      return;
+    }
+    const next = !sidetoneOn;
+    localSidetone = next;
+    if (native) {
+      void invoke("set_mic_to_monitor", { enabled: next }).catch(() => {});
+    }
+  }
+
+  function setSidetoneGain(raw: number) {
+    const clamped = Math.max(0, Math.min(1.5, raw));
+    const gain = Math.abs(clamped - 1) < 0.01 ? 1 : clamped;
+    if (onChangeSidetoneGain) {
+      onChangeSidetoneGain(gain);
+      return;
+    }
+    localSidetoneGain = gain;
+    if (native) {
+      void invoke("set_sidetone_gain", { gain }).catch(() => {});
+    }
+  }
+
+  onDestroy(() => {
+    if (localTestBus !== null && native) {
+      void invoke("set_test_tone", { bus: null }).catch(() => {});
+    }
+  });
 
   const MAX_GR_DB = 18;
   const CURVE_MIN = -60;
@@ -78,7 +175,83 @@
 </script>
 
 <section class="chain panel" aria-label={`${bus} channel processing`} style={`--accent:${accentColor}`}>
-  <div class="section-heading"><h2>Channel processing</h2><span style={`color:${accentColor}`}>{bus}</span></div>
+  <div class="section-heading">
+    <h2>Channel processing</h2>
+    <div class="chain-head-actions">
+      <button
+        type="button"
+        class="quiet-button test-tone-btn"
+        class:active={isTesting}
+        aria-pressed={isTesting}
+        data-tooltip={`Play a test tone through ${bus} to verify routing and balance`}
+        onclick={toggleTestSound}
+      >
+        <StudioIcon name={isTesting ? "pause" : "volume"} size={12} />
+        {isTesting ? "Stop test" : "Test sound"}
+      </button>
+      <span class="bus-tag" style={`color:${accentColor}`}>{bus}</span>
+    </div>
+  </div>
+
+  <div class="channel-tools">
+    <label class="tool-control">
+      <span class="tool-head">
+        <strong>Stereo pan</strong>
+        <button type="button" class="tool-reset" onclick={() => setPan(0)} title="Center pan">
+          <output>{formatPan(panValue)}</output>
+        </button>
+      </span>
+      <span class="pan-track">
+        <small>L</small>
+        <input
+          type="range"
+          class="horizontal-range"
+          min="-1"
+          max="1"
+          step="0.01"
+          value={panValue}
+          aria-label={`${bus} stereo pan`}
+          aria-valuetext={formatPan(panValue)}
+          ondblclick={() => setPan(0)}
+          oninput={(e) => setPan(Number(e.currentTarget.value))}
+        />
+        <small>R</small>
+      </span>
+    </label>
+
+    {#if bus === "Mic"}
+      <div class="tool-control sidetone-control">
+        <span class="tool-head">
+          <strong>Mic sidetone</strong>
+          <button
+            type="button"
+            class="switch"
+            class:on={sidetoneOn}
+            aria-pressed={sidetoneOn}
+            aria-label="Toggle mic sidetone"
+            onclick={toggleSidetone}
+          ><span></span></button>
+        </span>
+        <span class="pan-track" class:is-off={!sidetoneOn}>
+          <small>Gain</small>
+          <input
+            type="range"
+            class="horizontal-range"
+            min="0"
+            max="1.5"
+            step="0.01"
+            value={effectiveSidetoneGain}
+            disabled={!sidetoneOn}
+            aria-label="Mic sidetone gain"
+            aria-valuetext={`${Math.round(effectiveSidetoneGain * 100)}%`}
+            ondblclick={() => setSidetoneGain(1)}
+            oninput={(e) => setSidetoneGain(Number(e.currentTarget.value))}
+          />
+          <output>{Math.round(effectiveSidetoneGain * 100)}%</output>
+        </span>
+      </div>
+    {/if}
+  </div>
 
   <ol class="stages" aria-label="Signal flow, left to right">
     {#each stages as stage, i (stage.id)}
@@ -134,6 +307,29 @@
 <style>
   .chain { display: flex; flex-direction: column; gap: 18px; padding: 22px 23px; min-width: 0; }
   .chain :global(.section-heading) { margin-bottom: 0; }
+  .chain-head-actions { display: flex; align-items: center; gap: 10px; }
+  .bus-tag { font-size: 11px; font-weight: 600; }
+  .test-tone-btn { min-height: 28px; padding: 5px 10px; font-size: 10px; border: 1px solid var(--line); }
+  .test-tone-btn.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
+  .channel-tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .tool-control {
+    display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+    border-radius: 10px; border: 1px solid var(--line); background: var(--control);
+  }
+  .tool-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
+  .tool-head strong { font-weight: 600; color: var(--text); }
+  .tool-reset { background: transparent; padding: 0; color: var(--text-secondary); font: inherit; font-size: 10.5px; cursor: pointer; }
+  .tool-reset output { font-variant-numeric: tabular-nums; }
+  .pan-track { display: flex; align-items: center; gap: 8px; }
+  .pan-track small { font-size: 9.5px; color: var(--text-muted); font-weight: 600; }
+  .pan-track output { min-width: 34px; text-align: right; font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+  .pan-track .horizontal-range { margin: 0; flex: 1; }
+  .pan-track.is-off { opacity: 0.45; }
   .stages { list-style: none; margin: 0; padding: 0 0 4px; display: flex; align-items: stretch; gap: 0; overflow-x: auto; }
   .stage-wrap { display: flex; align-items: center; flex: 1 1 0; min-width: 84px; }
   .arrow { color: var(--text-muted); padding: 0 4px; font-size: 16px; flex-shrink: 0; }

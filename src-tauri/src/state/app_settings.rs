@@ -55,6 +55,17 @@ fn existing_install_chosen() -> bool {
     true
 }
 
+/// Global keyboard shortcuts (e.g. `"Ctrl+Shift+M"`), active even when the window is closed to tray.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GlobalHotkeys {
+    pub mute_mic: Option<String>,
+    pub mute_all: Option<String>,
+    pub next_scene: Option<String>,
+    pub chat_mix_up: Option<String>,
+    pub chat_mix_down: Option<String>,
+}
+
 /// Application-level (non-audio) preferences, persisted next to `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -87,6 +98,9 @@ pub struct AppSettings {
     /// Set once the old software monitor gain has been reset to 1.0 (the slider is now the device
     /// volume). Internal: written by startup, never by the settings form.
     pub master_gain_reset: bool,
+    /// Global keyboard shortcuts (active even when the window is closed to tray).
+    #[serde(default)]
+    pub hotkeys: GlobalHotkeys,
 }
 
 impl Default for AppSettings {
@@ -112,6 +126,7 @@ impl Default for AppSettings {
             interface_mode_chosen: false,
             theme: ThemeMode::Dark,
             master_gain_reset: false,
+            hotkeys: GlobalHotkeys::default(),
         }
     }
 }

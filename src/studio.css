@@ -2186,3 +2186,156 @@ code {
 .master-mode button.on { background: rgba(255,255,255,.16); opacity: 1; }
 :root[data-theme="light"] .master-mode { background: rgba(0,0,0,.08); }
 :root[data-theme="light"] .master-mode button.on { background: rgba(255,255,255,.85); }
+
+.routing-heading-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.routing-view-group {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.routing-view-group button {
+  width: 26px;
+  height: 24px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--text-muted, #9b94a9);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.routing-view-group button:hover { color: var(--text-primary, #f4f3f7); }
+.routing-view-group button.on {
+  background: rgba(255, 255, 255, 0.13);
+  color: var(--text-primary, #f4f3f7);
+}
+.production-grid .routing > .app-list.app-list-icons,
+.app-list.app-list-icons {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(60px, 1fr));
+  align-content: start;
+  gap: 8px;
+  padding: 10px 2px 14px;
+}
+.app-list-icons .empty-state {
+  grid-column: 1 / -1;
+}
+.app-icon-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 6px 8px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  cursor: grab;
+  user-select: none;
+  transition: transform 160ms var(--ease), background-color 160ms ease, border-color 160ms ease;
+}
+.app-icon-tile:hover {
+  transform: translateY(-2px);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+.app-icon-tile:active { cursor: grabbing; }
+.app-icon-bus {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  min-width: 16px;
+  height: 16px;
+  min-height: 0;
+  padding: 0 4px;
+  border-radius: 5px;
+  font-size: 8px;
+  font-weight: 700;
+  background: rgba(0, 0, 0, 0.35);
+  display: grid;
+  place-items: center;
+}
+.app-icon-bus:hover { background: rgba(0, 0, 0, 0.6); }
+.app-icon-name {
+  width: 100%;
+  font-size: 9px;
+  text-align: center;
+  color: var(--text-secondary, #d5cddf);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-theme="light"] .routing-view-group { background: rgba(35, 28, 56, 0.06); }
+:root[data-theme="light"] .routing-view-group button.on { background: #ffffff; color: var(--text); box-shadow: 0 1px 2px rgba(20, 16, 36, 0.12); }
+:root[data-theme="light"] .app-icon-tile { background: rgba(35, 28, 56, 0.03); border-color: rgba(35, 28, 56, 0.08); }
+:root[data-theme="light"] .app-icon-tile:hover { background: rgba(35, 28, 56, 0.06); border-color: rgba(35, 28, 56, 0.16); }
+:root[data-theme="light"] .app-icon-bus { background: rgba(255, 255, 255, 0.85); }
+:root[data-theme="light"] .app-icon-name { color: var(--text-secondary); }
+
+.app-volume-popover {
+  position: fixed;
+  z-index: 90;
+  width: 216px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: #1f1e26;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+  display: grid;
+  gap: 8px;
+}
+.app-volume-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.app-volume-popover-title {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.app-volume-popover-title strong {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary, #f4f3f7);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-volume-popover-title span {
+  font-size: 9px;
+  font-weight: 600;
+}
+.app-volume-popover-slider {
+  margin: 2px 0 0;
+}
+.app-volume-popover-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.app-volume-popover-actions .text-button {
+  margin-left: 0;
+  font-size: 9px;
+  padding: 2px 4px;
+}
+.app-volume-popover-note {
+  font-size: 10px;
+  color: var(--text-muted, #a2a1ac);
+}
+:root[data-theme="light"] .app-volume-popover {
+  background: #ffffff;
+  border-color: rgba(35, 28, 56, 0.14);
+  box-shadow: 0 12px 30px rgba(20, 16, 36, 0.16);
+}
+:root[data-theme="light"] .app-volume-popover-title strong { color: var(--text); }

@@ -24,7 +24,7 @@
   import PresetsPanel from "./PresetsPanel.svelte";
   import MixingPanel from "./MixingPanel.svelte";
   import { checkForUpdates, downloadUpdate, installUpdate, updateState } from "../updates.svelte";
-  import type { DuckingConfig, RouterConfig } from "../types";
+  import type { ActiveAudioProcess, DuckingConfig, RouterConfig } from "../types";
   import {
     appSettings,
     resetAppSettings,
@@ -33,6 +33,24 @@
   } from "../appSettings.svelte";
 
   type Theme = "dark" | "light" | "system";
+  type HotkeyAction = "muteMic" | "muteAll" | "nextScene" | "chatMixUp" | "chatMixDown";
+  type GlobalHotkeys = Record<HotkeyAction, string | null>;
+
+  const EMPTY_HOTKEYS: GlobalHotkeys = {
+    muteMic: null,
+    muteAll: null,
+    nextScene: null,
+    chatMixUp: null,
+    chatMixDown: null,
+  };
+
+  const HOTKEY_ACTIONS: { id: HotkeyAction; label: string; desc: string }[] = [
+    { id: "muteMic", label: "Mute Mic", desc: "Toggle microphone mute anywhere" },
+    { id: "muteAll", label: "Mute All", desc: "Mute or unmute all channels" },
+    { id: "nextScene", label: "Next Scene", desc: "Cycle to the next saved scene" },
+    { id: "chatMixUp", label: "ChatMix Up", desc: "Shift ChatMix balance toward Chat" },
+    { id: "chatMixDown", label: "ChatMix Down", desc: "Shift ChatMix balance toward Game" },
+  ];
 
   interface Props {
     open: boolean;
@@ -53,6 +71,9 @@
     onChangeDucking: (next: DuckingConfig) => void;
     /** A scene or output profile was applied; `config` is the engine's resulting config. */
     onPresetApplied: (config: RouterConfig) => void;
+    processes?: ActiveAudioProcess[];
+    processVolumes?: Record<string, number>;
+    onChangeProcessVolume?: (exeName: string, volume: number) => void;
   }
 
   let {
@@ -71,6 +92,9 @@
     duckGain,
     onChangeDucking,
     onPresetApplied,
+    processes,
+    processVolumes,
+    onChangeProcessVolume,
   }: Props = $props();
 
   const DEVELOPER = "CafeTako";
@@ -83,9 +107,9 @@
     { id: "general", label: "General", icon: "settings", hint: "Startup, window and notification behavior" },
     { id: "audio", label: "Audio", icon: "headphones", hint: "Devices and virtual cables" },
     { id: "presets", label: "Presets", icon: "mix", hint: "Scenes, auto-switching and output profiles" },
-    { id: "mixing", label: "Mixing", icon: "volume", hint: "Auto-ducking between channels" },
+    { id: "mixing", label: "Mixing", icon: "volume", hint: "Auto-ducking and per-app volume" },
     { id: "appearance", label: "Appearance", icon: "sun", hint: "Theme, tooltips and motion" },
-    { id: "shortcuts", label: "Shortcuts", icon: "keyboard", hint: "Keyboard reference" },
+    { id: "shortcuts", label: "Shortcuts", icon: "keyboard", hint: "Global hotkeys and keyboard reference" },
     { id: "diagnostics", label: "Diagnostics", icon: "wave", hint: "Engine health, devices and logs" },
     { id: "updates", label: "Updates", icon: "download", hint: "Version and update checks" },
     { id: "advanced", label: "Advanced", icon: "wrench", hint: "Backups, setup, data folder and quit" },
@@ -109,6 +133,84 @@
   let saveError = $state<string | null>(null);
   let armed = $state<"reset" | "quit" | null>(null);
   let armTimer: ReturnType<typeof setTimeout> | undefined;
+  let recordingHotkey = $state<HotkeyAction | null>(null);
+  let hotkeySaving = $state(false);
+  let hotkeys = $state<GlobalHotkeys>({ ...EMPTY_HOTKEYS });
+
+  $effect(() => {
+    if (!open || hotkeySaving) return;
+    const saved = (appSettings as AppSettings & { hotkeys?: Partial<GlobalHotkeys> }).hotkeys;
+    hotkeys = { ...EMPTY_HOTKEYS, ...(saved ?? {}) };
+  });
+
+  $effect(() => {
+    if (tab !== "shortcuts" || !open) recordingHotkey = null;
+  });
+
+  function formatHotkeyEvent(e: KeyboardEvent): string | null {
+    const ignored = new Set(["Control", "Shift", "Alt", "Meta", "OS"]);
+    if (ignored.has(e.key)) return null;
+
+    let key = e.key;
+    if (e.code.startsWith("Key")) key = e.code.slice(3).toUpperCase();
+    else if (e.code.startsWith("Digit")) key = e.code.slice(5);
+    else if (key === " ") key = "Space";
+    else if (key.startsWith("Arrow")) key = key.slice(5);
+    else if (key.length === 1) key = key.toUpperCase();
+
+    const mods: string[] = [];
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+
+    const isFnKey = /^F([1-9]|1[0-2])$/.test(key);
+    if (mods.length === 0 && !isFnKey) return null;
+
+    return [...mods, key].join("+");
+  }
+
+  async function saveHotkey(action: HotkeyAction, combo: string | null) {
+    const previous = { ...hotkeys };
+    const next: GlobalHotkeys = { ...hotkeys, [action]: combo };
+    hotkeys = next;
+    recordingHotkey = null;
+    saveError = null;
+    hotkeySaving = true;
+    try {
+      (appSettings as AppSettings & { hotkeys?: GlobalHotkeys }).hotkeys = next;
+      if (native) {
+        await invoke("set_global_hotkeys", { hotkeys: next });
+      }
+      const label = HOTKEY_ACTIONS.find((a) => a.id === action)?.label ?? action;
+      onNotify(combo ? `${label} bound to ${combo}` : `${label} hotkey cleared`);
+    } catch (err) {
+      hotkeys = previous;
+      (appSettings as AppSettings & { hotkeys?: GlobalHotkeys }).hotkeys = previous;
+      saveError = `Could not save hotkey: ${String(err)}`;
+    } finally {
+      hotkeySaving = false;
+    }
+  }
+
+  function handleHotkeyKeydown(e: KeyboardEvent, action: HotkeyAction) {
+    if (recordingHotkey !== action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      recordingHotkey = null;
+      return;
+    }
+    if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      void saveHotkey(action, null);
+      return;
+    }
+    const combo = formatHotkeyEvent(e);
+    if (!combo) {
+      saveError = "Include Ctrl, Alt, or Shift (or use F1–F12) for global hotkeys.";
+      return;
+    }
+    void saveHotkey(action, combo);
+  }
 
 
   // Diagnostics is a support tool; Simple mode keeps everyone else's tabs.
@@ -209,6 +311,14 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (!open) return;
+    if (recordingHotkey !== null) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        recordingHotkey = null;
+      }
+      return;
+    }
     if (e.key === "Escape") {
       // Let an open dropdown close itself first.
       if (document.querySelector(".studio-select-menu")) return;
@@ -405,7 +515,7 @@
             <PresetsPanel {native} onApplied={onPresetApplied} {onNotify} />
 
           {:else if tab === "mixing"}
-            <MixingPanel {ducking} {duckGain} onChange={onChangeDucking} />
+            <MixingPanel {ducking} {duckGain} onChange={onChangeDucking} {native} {processes} {processVolumes} {onChangeProcessVolume} />
 
           {:else if tab === "appearance"}
             <div class="settings-group">
@@ -433,6 +543,65 @@
             </div>
 
           {:else if tab === "shortcuts"}
+            <div class="settings-group">
+              <h4>Global hotkeys</h4>
+              <p class="settings-note hotkey-intro">
+                System-wide shortcuts that work even when Stellars is minimized to the tray.{#if !native} · Desktop app only{/if}
+              </p>
+              <div class="hotkey-list">
+                {#each HOTKEY_ACTIONS as act (act.id)}
+                  {@const binding = hotkeys[act.id]}
+                  {@const isRecording = recordingHotkey === act.id}
+                  <div class="setting-row hotkey-row" class:is-disabled={!native}>
+                    <div class="setting-copy">
+                      <strong>{act.label}</strong>
+                      <small>{act.desc}</small>
+                    </div>
+                    <div class="hotkey-controls">
+                      <button
+                        type="button"
+                        class="hotkey-capture"
+                        class:recording={isRecording}
+                        aria-pressed={isRecording}
+                        aria-label={`Set global hotkey for ${act.label}`}
+                        onclick={() => {
+                          saveError = null;
+                          recordingHotkey = isRecording ? null : act.id;
+                        }}
+                        onkeydown={(e) => handleHotkeyKeydown(e, act.id)}
+                        onblur={() => {
+                          if (recordingHotkey === act.id) recordingHotkey = null;
+                        }}
+                      >
+                        {#if isRecording}
+                          <span class="recording-label">Press keys…</span>
+                        {:else if binding}
+                          <span class="keys">
+                            {#each binding.split("+") as part}
+                              <kbd>{part}</kbd>
+                            {/each}
+                          </span>
+                        {:else}
+                          <span class="unbound-label">Click to bind</span>
+                        {/if}
+                      </button>
+                      {#if binding}
+                        <button
+                          type="button"
+                          class="icon-button"
+                          aria-label={`Clear ${act.label} hotkey`}
+                          data-tooltip="Clear hotkey"
+                          disabled={hotkeySaving}
+                          onclick={() => saveHotkey(act.id, null)}
+                        >
+                          <StudioIcon name="close" size={13} />
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            </div>
             <div class="settings-group">
               <h4>Keyboard</h4>
               <ul class="shortcut-list">
@@ -843,6 +1012,33 @@
     text-align: center;
     color: var(--text);
   }
+  .hotkey-intro { margin: 0 0 8px; }
+  .hotkey-list { display: flex; flex-direction: column; }
+  .hotkey-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .hotkey-capture {
+    min-width: 132px;
+    min-height: 34px;
+    padding: 5px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--line-strong);
+    background: var(--panel-inset);
+    color: var(--text);
+    font: inherit;
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+  .hotkey-capture:hover { border-color: var(--violet); }
+  .hotkey-capture.recording {
+    border-color: var(--teal);
+    background: color-mix(in srgb, var(--teal) 12%, var(--panel-inset));
+    color: var(--teal);
+  }
+  .recording-label { font-weight: 600; }
+  .unbound-label { color: var(--text-muted); }
 
   /* Updates */
   .update-card, .donate-card {

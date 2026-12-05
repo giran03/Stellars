@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use crate::state::debounced_save::DebouncedSaver;
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 
 /// How often the meter thread re-checks while paused.
 const PAUSED_POLL: Duration = Duration::from_millis(100);
@@ -53,6 +53,8 @@ pub struct AppState {
     config_saver: DebouncedSaver,
     /// True when the previous session did not end cleanly (set once at startup).
     pub recovered_from_crash: AtomicBool,
+    /// Event-driven hardware volume watcher for the active monitor output device.
+    pub volume_watcher: Mutex<Option<crate::interop::endpoint_volume::EndpointVolumeWatcher>>,
 }
 
 fn log_actions(actions: Vec<String>) {
@@ -120,6 +122,7 @@ impl AppState {
             mute_all_snapshot: Mutex::new(None),
             config_saver,
             recovered_from_crash: AtomicBool::new(false),
+            volume_watcher: Mutex::new(None),
         }
     }
 
@@ -128,6 +131,38 @@ impl AppState {
             .lock()
             .map(|p| p.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Finds an auto-apply scene for `exe` without cloning `PresetStore`. Returns `(id, name)`
+    /// only if it differs from the currently active scene.
+    pub fn matching_auto_scene(&self, exe: &str) -> Option<(String, String)> {
+        let guard = self
+            .presets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.scenes.iter().all(|s| s.auto_apps.is_empty()) {
+            return None;
+        }
+        let scene = guard.scene_for_app(exe)?;
+        if guard.active_scene_id.as_deref() == Some(scene.id.as_str()) {
+            return None;
+        }
+        Some((scene.id.clone(), scene.name.clone()))
+    }
+
+    /// Rebinds the hardware volume callback to the current monitor output device.
+    pub fn rebind_volume_watcher(&self) {
+        let device_id = self
+            .current_engine()
+            .config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.master_output_device_id.clone());
+        if let Ok(guard) = self.volume_watcher.lock() {
+            if let Some(watcher) = guard.as_ref() {
+                watcher.rebind(device_id);
+            }
+        }
     }
 
     /// Applies `mutate` to the preset store and persists it; the store is unchanged on error.
@@ -164,6 +199,7 @@ impl AppState {
             Ok(())
         })?;
         logging::info(&format!("Scene applied: {}", scene.name));
+        crate::tray::notify_state_changed();
         let applied = engine
             .config
             .lock()
@@ -188,6 +224,8 @@ impl AppState {
         guard.shutdown();
         *guard = AudioRouterEngine::start(cfg);
         let _ = guard.scan_and_sync_processes();
+        drop(guard);
+        crate::tray::notify_state_changed();
         Ok(())
     }
 
@@ -241,6 +279,7 @@ impl AppState {
             }
         };
         self.persist_config(&engine);
+        crate::tray::notify_state_changed();
         now_muted
     }
 
@@ -336,40 +375,48 @@ pub fn compute_eq_response_payload(bands: &[EqBandConfig], num_points: usize) ->
 }
 
 #[tauri::command]
-pub fn get_router_state(state: State<'_, AppState>) -> Result<FullRouterStatePayload, String> {
+pub async fn get_router_state(
+    state: State<'_, AppState>,
+) -> Result<FullRouterStatePayload, String> {
     let engine = state.current_engine();
-    let endpoints = enumerate_audio_endpoints().unwrap_or_default();
-    let processes = engine.scan_and_sync_processes().unwrap_or_default();
-    let config = engine
-        .config
-        .lock()
-        .map_err(|_| "Config lock poisoned".to_string())?
-        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let endpoints = enumerate_audio_endpoints().unwrap_or_default();
+        let processes = engine.scan_and_sync_processes().unwrap_or_default();
+        let config = engine
+            .config
+            .lock()
+            .map_err(|_| "Config lock poisoned".to_string())?
+            .clone();
 
-    let diagnostics = DiagnosticsSnapshot {
-        master_running: engine.diagnostics.master_running.load(Ordering::Acquire),
-        mic_running: engine.diagnostics.mic_running.load(Ordering::Acquire),
-        callback_count: engine.diagnostics.callback_count.load(Ordering::Relaxed),
-        underrun_count: engine.diagnostics.underrun_count.load(Ordering::Relaxed),
-    };
+        let diagnostics = DiagnosticsSnapshot {
+            master_running: engine.diagnostics.master_running.load(Ordering::Acquire),
+            mic_running: engine.diagnostics.mic_running.load(Ordering::Acquire),
+            callback_count: engine.diagnostics.callback_count.load(Ordering::Relaxed),
+            underrun_count: engine.diagnostics.underrun_count.load(Ordering::Relaxed),
+        };
 
-    let cable_status = inspect_virtual_cables(&config, &endpoints);
+        let cable_status = inspect_virtual_cables(&config, &endpoints);
 
-    Ok(FullRouterStatePayload {
-        config,
-        endpoints,
-        processes,
-        diagnostics,
-        cable_status,
+        Ok(FullRouterStatePayload {
+            config,
+            endpoints,
+            processes,
+            diagnostics,
+            cable_status,
+        })
     })
+    .await
+    .map_err(|e| format!("Failed to gather router state: {e}"))?
 }
 
 #[tauri::command]
-pub fn refresh_audio_processes(
+pub async fn refresh_audio_processes(
     state: State<'_, AppState>,
 ) -> Result<Vec<ActiveAudioProcess>, String> {
     let engine = state.current_engine();
-    engine.scan_and_sync_processes()
+    tauri::async_runtime::spawn_blocking(move || engine.scan_and_sync_processes())
+        .await
+        .map_err(|e| format!("Failed to refresh audio processes: {e}"))?
 }
 
 #[tauri::command]
@@ -396,11 +443,15 @@ fn monitor_device_id(state: &State<'_, AppState>) -> Option<String> {
 
 /// Windows volume of the monitor output device (or the Windows default output when none is set).
 #[tauri::command]
-pub fn get_monitor_hardware_volume(
+pub async fn get_monitor_hardware_volume(
     state: State<'_, AppState>,
 ) -> Result<crate::interop::endpoint_volume::OutputVolume, String> {
     let id = monitor_device_id(&state);
-    crate::interop::endpoint_volume::get_output_volume(id.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::interop::endpoint_volume::get_output_volume(id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to read monitor hardware volume: {e}"))?
 }
 
 #[tauri::command]
@@ -512,6 +563,9 @@ pub fn set_bus_volume_mute(
     let engine = state.current_engine();
     engine.update_bus_volume_mute(bus, volume, muted, pre_gain_db);
     state.persist_config(&engine);
+    if bus == BusId::Mic {
+        crate::tray::notify_state_changed();
+    }
     Ok(())
 }
 
@@ -606,48 +660,55 @@ pub fn reset_all_endpoints(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_audio_devices(
-    state: State<'_, AppState>,
+pub async fn set_audio_devices(
+    app: tauri::AppHandle,
     master_output_device_id: Option<String>,
     dummy_sink_device_id: Option<String>,
     physical_mic_device_id: Option<String>,
     virtual_mic_output_device_id: Option<String>,
     stream_output_device_id: Option<Option<String>>,
 ) -> Result<RouterConfig, String> {
-    let updated_cfg = {
-        let mut engine_guard = state
-            .engine
-            .lock()
-            .map_err(|_| "Engine lock poisoned".to_string())?;
-        let mut cfg = engine_guard
-            .config
-            .lock()
-            .map_err(|_| "Config lock poisoned".to_string())?
-            .clone();
-        let previous_sink = cfg.dummy_sink_device_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let updated_cfg = {
+            let mut engine_guard = state
+                .engine
+                .lock()
+                .map_err(|_| "Engine lock poisoned".to_string())?;
+            let mut cfg = engine_guard
+                .config
+                .lock()
+                .map_err(|_| "Config lock poisoned".to_string())?
+                .clone();
+            let previous_sink = cfg.dummy_sink_device_id.clone();
 
-        cfg.master_output_device_id = master_output_device_id.filter(|s| !s.trim().is_empty());
-        cfg.dummy_sink_device_id = dummy_sink_device_id.filter(|s| !s.trim().is_empty());
-        cfg.physical_mic_device_id = physical_mic_device_id.filter(|s| !s.trim().is_empty());
-        cfg.virtual_mic_output_device_id =
-            virtual_mic_output_device_id.filter(|s| !s.trim().is_empty());
-        if let Some(stream_id_opt) = stream_output_device_id {
-            cfg.stream.output_device_id = stream_id_opt.filter(|s| !s.trim().is_empty());
-        }
+            cfg.master_output_device_id = master_output_device_id.filter(|s| !s.trim().is_empty());
+            cfg.dummy_sink_device_id = dummy_sink_device_id.filter(|s| !s.trim().is_empty());
+            cfg.physical_mic_device_id = physical_mic_device_id.filter(|s| !s.trim().is_empty());
+            cfg.virtual_mic_output_device_id =
+                virtual_mic_output_device_id.filter(|s| !s.trim().is_empty());
+            if let Some(stream_id_opt) = stream_output_device_id {
+                cfg.stream.output_device_id = stream_id_opt.filter(|s| !s.trim().is_empty());
+            }
 
-        validate_stream_destination(&cfg, &cfg.stream)?;
+            validate_stream_destination(&cfg, &cfg.stream)?;
 
-        let _ = apply_system_virtual_cable_names(&cfg);
-        if let Ok(endpoints) = enumerate_audio_endpoints() {
-            log_actions(silent_sink::sync_mute(previous_sink.as_deref(), &cfg, &endpoints));
-        }
-        let _ = cfg.save_to_path(&state.config_path);
-        engine_guard.shutdown();
-        *engine_guard = AudioRouterEngine::start(cfg.clone());
-        let _ = engine_guard.scan_and_sync_processes();
-        cfg
-    };
-    Ok(updated_cfg)
+            let _ = apply_system_virtual_cable_names(&cfg);
+            if let Ok(endpoints) = enumerate_audio_endpoints() {
+                log_actions(silent_sink::sync_mute(previous_sink.as_deref(), &cfg, &endpoints));
+            }
+            let _ = cfg.save_to_path(&state.config_path);
+            engine_guard.shutdown();
+            *engine_guard = AudioRouterEngine::start(cfg.clone());
+            let _ = engine_guard.scan_and_sync_processes();
+            cfg
+        };
+        state.rebind_volume_watcher();
+        crate::tray::notify_state_changed();
+        Ok(updated_cfg)
+    })
+    .await
+    .map_err(|e| format!("Failed to set audio devices: {e}"))?
 }
 
 /// Changes the Windows default playback or recording device (whichever `device_id` is).
@@ -729,83 +790,89 @@ pub fn auto_route_virtual_cables(
 }
 
 // `async`: the download and driver install take a while; on the UI thread the window would freeze.
-#[tauri::command(async)]
-pub fn install_or_repair_virtual_cables(
-    state: State<'_, AppState>,
+#[tauri::command]
+pub async fn install_or_repair_virtual_cables(
+    app: tauri::AppHandle,
     install_hifi_cable: Option<bool>,
     force_repair: Option<bool>,
 ) -> Result<VirtualCableSetupResult, String> {
-    // 1. Snapshot physical default endpoints BEFORE driver installation so Windows cannot hijack headphones/mic
-    let pre_endpoints = enumerate_audio_endpoints().unwrap_or_default();
-    let pre_phys_render = pre_endpoints
-        .iter()
-        .find(|e| e.flow == "Render" && e.is_default && !is_virtual_audio_endpoint_name(&e.name))
-        .or_else(|| {
-            pre_endpoints
-                .iter()
-                .find(|e| e.flow == "Render" && !is_virtual_audio_endpoint_name(&e.name))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        // 1. Snapshot physical default endpoints BEFORE driver installation so Windows cannot hijack headphones/mic
+        let pre_endpoints = enumerate_audio_endpoints().unwrap_or_default();
+        let pre_phys_render = pre_endpoints
+            .iter()
+            .find(|e| e.flow == "Render" && e.is_default && !is_virtual_audio_endpoint_name(&e.name))
+            .or_else(|| {
+                pre_endpoints
+                    .iter()
+                    .find(|e| e.flow == "Render" && !is_virtual_audio_endpoint_name(&e.name))
+            })
+            .map(|e| e.id.clone());
+        let pre_phys_mic = pre_endpoints
+            .iter()
+            .find(|e| e.flow == "Capture" && e.is_default && !is_virtual_audio_endpoint_name(&e.name))
+            .or_else(|| {
+                pre_endpoints
+                    .iter()
+                    .find(|e| e.flow == "Capture" && !is_virtual_audio_endpoint_name(&e.name))
+            })
+            .map(|e| e.id.clone());
+
+        // 2. Run elevated VB-CABLE + Hi-Fi Cable installation / repair
+        let (mut actions_taken, reboot_recommended) = run_elevated_vbcable_installer(
+            install_hifi_cable.unwrap_or(true),
+            force_repair.unwrap_or(false),
+        )?;
+
+        // 3. Re-enumerate endpoints and auto-assign Silent Sink, Virtual Mic, and Stream Mix
+        let initial_endpoints = enumerate_audio_endpoints()?;
+        let mut engine_guard = state
+            .engine
+            .lock()
+            .map_err(|_| "Engine lock poisoned".to_string())?;
+        let mut cfg = engine_guard
+            .config
+            .lock()
+            .map_err(|_| "Config lock poisoned".to_string())?
+            .clone();
+
+        if cfg.master_output_device_id.is_none() {
+            cfg.master_output_device_id = pre_phys_render;
+        }
+        if cfg.physical_mic_device_id.is_none() {
+            cfg.physical_mic_device_id = pre_phys_mic;
+        }
+
+        let route_actions = auto_assign_virtual_routes(&mut cfg, &initial_endpoints, false);
+        actions_taken.extend(route_actions);
+        let rename_actions = apply_system_virtual_cable_names(&cfg);
+        actions_taken.extend(rename_actions);
+
+        let endpoints = enumerate_audio_endpoints().unwrap_or(initial_endpoints);
+        let _ = cfg.save_to_path(&state.config_path);
+        engine_guard.shutdown();
+        *engine_guard = AudioRouterEngine::start(cfg.clone());
+        let _ = engine_guard.scan_and_sync_processes();
+
+        let cable_status = inspect_virtual_cables(&cfg, &endpoints);
+        Ok(VirtualCableSetupResult {
+            config: cfg,
+            endpoints,
+            cable_status,
+            actions_taken,
+            reboot_recommended,
         })
-        .map(|e| e.id.clone());
-    let pre_phys_mic = pre_endpoints
-        .iter()
-        .find(|e| e.flow == "Capture" && e.is_default && !is_virtual_audio_endpoint_name(&e.name))
-        .or_else(|| {
-            pre_endpoints
-                .iter()
-                .find(|e| e.flow == "Capture" && !is_virtual_audio_endpoint_name(&e.name))
-        })
-        .map(|e| e.id.clone());
-
-    // 2. Run elevated VB-CABLE + Hi-Fi Cable installation / repair
-    let (mut actions_taken, reboot_recommended) = run_elevated_vbcable_installer(
-        install_hifi_cable.unwrap_or(true),
-        force_repair.unwrap_or(false),
-    )?;
-
-    // 3. Re-enumerate endpoints and auto-assign Silent Sink, Virtual Mic, and Stream Mix
-    let initial_endpoints = enumerate_audio_endpoints()?;
-    let mut engine_guard = state
-        .engine
-        .lock()
-        .map_err(|_| "Engine lock poisoned".to_string())?;
-    let mut cfg = engine_guard
-        .config
-        .lock()
-        .map_err(|_| "Config lock poisoned".to_string())?
-        .clone();
-
-    if cfg.master_output_device_id.is_none() {
-        cfg.master_output_device_id = pre_phys_render;
-    }
-    if cfg.physical_mic_device_id.is_none() {
-        cfg.physical_mic_device_id = pre_phys_mic;
-    }
-
-    let route_actions = auto_assign_virtual_routes(&mut cfg, &initial_endpoints, false);
-    actions_taken.extend(route_actions);
-    let rename_actions = apply_system_virtual_cable_names(&cfg);
-    actions_taken.extend(rename_actions);
-
-    let endpoints = enumerate_audio_endpoints().unwrap_or(initial_endpoints);
-    let _ = cfg.save_to_path(&state.config_path);
-    engine_guard.shutdown();
-    *engine_guard = AudioRouterEngine::start(cfg.clone());
-    let _ = engine_guard.scan_and_sync_processes();
-
-    let cable_status = inspect_virtual_cables(&cfg, &endpoints);
-    Ok(VirtualCableSetupResult {
-        config: cfg,
-        endpoints,
-        cable_status,
-        actions_taken,
-        reboot_recommended,
     })
+    .await
+    .map_err(|e| format!("Failed to install or repair virtual cables: {e}"))?
 }
 
 /// Streams real-time 60Hz VU peak + RMS meters over a Tauri v2 `Channel`.
 /// Automatically terminates when the channel disconnects (e.g., when WebView2 is destroyed).
 #[tauri::command]
 pub fn subscribe_peak_meters(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     on_meter: Channel<AllBusMetersPayload>,
 ) -> Result<(), String> {
@@ -824,6 +891,7 @@ pub fn subscribe_peak_meters(
             // The last snapshot the UI has. Identical snapshots (silence) are not re-sent, and it is
             // cleared while paused so the first snapshot after resuming always goes out.
             let mut last_sent: Option<AllBusMetersPayload> = None;
+            let mut last_error_seq: Option<u64> = None;
             while !cancel_flag.load(Ordering::Acquire) {
                 let hz = pacing.effective_hz();
                 if hz == 0 {
@@ -835,6 +903,12 @@ pub fn subscribe_peak_meters(
                     Ok(engine) => Arc::clone(&engine),
                     Err(_) => break,
                 };
+                let err_seq = engine.meters.stream_error_seq.load(Ordering::Acquire);
+                if last_error_seq != Some(err_seq) {
+                    let err = engine.stream_error();
+                    let _ = app.emit("stream-error-changed", err);
+                    last_error_seq = Some(err_seq);
+                }
                 let payload = engine.meters_snapshot();
                 if last_sent.as_ref() != Some(&payload) {
                     if on_meter.send(payload.clone()).is_err() {
@@ -914,9 +988,13 @@ fn apply_app_settings(
 ) -> Result<AppSettings, String> {
     use tauri::Manager;
 
+    let prev = state.app_settings();
     // The theme has its own command; the settings form does not carry it.
-    settings.theme = state.app_settings().theme;
-    settings.master_gain_reset = state.app_settings().master_gain_reset;
+    settings.theme = prev.theme;
+    settings.master_gain_reset = prev.master_gain_reset;
+    if settings.hotkeys != prev.hotkeys {
+        crate::interop::hotkeys::apply(&settings.hotkeys)?;
+    }
     if settings.launch_on_startup != autostart::is_enabled() {
         autostart::set_enabled(settings.launch_on_startup)?;
     }
@@ -931,6 +1009,22 @@ fn apply_app_settings(
         *current = settings.clone();
     }
     Ok(settings)
+}
+
+/// Updates and registers system-wide global hotkeys (persisted in `app_settings.json`).
+#[tauri::command]
+pub fn set_global_hotkeys(
+    state: State<'_, AppState>,
+    hotkeys: crate::state::app_settings::GlobalHotkeys,
+) -> Result<crate::state::app_settings::GlobalHotkeys, String> {
+    crate::interop::hotkeys::apply(&hotkeys)?;
+    let mut settings = state.app_settings();
+    settings.hotkeys = hotkeys.clone();
+    settings.save_to_path(&state.settings_path)?;
+    if let Ok(mut current) = state.settings.lock() {
+        current.hotkeys = hotkeys.clone();
+    }
+    Ok(hotkeys)
 }
 
 /// Remembers the window's colour theme so the native tray menu can match it.
@@ -1152,16 +1246,26 @@ pub fn install_update() {
 
 /// Setup checks alone (cables, routes, Windows defaults), for the first-run wizard.
 #[tauri::command]
-pub fn get_setup_checks(state: State<'_, AppState>) -> Vec<HealthCheck> {
-    state.setup_checks()
+pub async fn get_setup_checks(app: tauri::AppHandle) -> Result<Vec<HealthCheck>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.setup_checks()
+    })
+    .await
+    .map_err(|e| format!("Failed to run setup checks: {e}"))
 }
 
 /// Stops Stellars' routing and restores Windows audio to its state before Stellars.
 #[tauri::command]
-pub fn restore_windows_audio(app: tauri::AppHandle, state: State<'_, AppState>) -> Vec<String> {
-    let log = state.restore_windows_audio();
-    let _ = tauri::Emitter::emit(&app, "audio-restored", ());
-    log
+pub async fn restore_windows_audio(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let log = state.restore_windows_audio();
+        let _ = app.emit("audio-restored", ());
+        log
+    })
+    .await
+    .map_err(|e| format!("Failed to restore Windows audio: {e}"))
 }
 
 /// Starts routing again after [`restore_windows_audio`].
@@ -1172,10 +1276,15 @@ pub fn resume_audio_engine(state: State<'_, AppState>) -> Result<(), String> {
 
 /// Writes the support file and shows it in Explorer. Returns its path.
 #[tauri::command]
-pub fn export_support_file(state: State<'_, AppState>) -> Result<String, String> {
-    let path = state.write_support_file()?;
-    let _ = spawn_detached("explorer.exe", &[&format!("/select,{}", path.display())]);
-    Ok(path.display().to_string())
+pub async fn export_support_file(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let path = state.write_support_file()?;
+        let _ = spawn_detached("explorer.exe", &[&format!("/select,{}", path.display())]);
+        Ok(path.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to export support file: {e}"))?
 }
 
 /// All presets, scenes and output profiles as a shareable JSON text.
@@ -1219,22 +1328,27 @@ pub fn open_logs_folder() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn create_backup(state: State<'_, AppState>) -> Result<BackupInfo, String> {
-    let engine = state.current_engine();
-    let cfg = engine
-        .config
-        .lock()
-        .map_err(|_| "Config lock poisoned".to_string())?
-        .clone();
-    let info = backup::create(
-        &backup::backups_dir(&state.data_dir()),
-        BackupKind::Manual,
-        &cfg,
-        &state.app_settings(),
-        &state.presets_snapshot(),
-    )?;
-    logging::info(&format!("Backup created: {}", info.name));
-    Ok(info)
+pub async fn create_backup(app: tauri::AppHandle) -> Result<BackupInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let engine = state.current_engine();
+        let cfg = engine
+            .config
+            .lock()
+            .map_err(|_| "Config lock poisoned".to_string())?
+            .clone();
+        let info = backup::create(
+            &backup::backups_dir(&state.data_dir()),
+            BackupKind::Manual,
+            &cfg,
+            &state.app_settings(),
+            &state.presets_snapshot(),
+        )?;
+        logging::info(&format!("Backup created: {}", info.name));
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("Failed to create backup: {e}"))?
 }
 
 #[tauri::command]
@@ -1256,38 +1370,42 @@ pub fn open_backups_folder(state: State<'_, AppState>) -> Result<(), String> {
 
 /// Restores a backup. The current state is backed up first so a restore can itself be undone.
 #[tauri::command]
-pub fn restore_backup(
+pub async fn restore_backup(
     app: tauri::AppHandle,
-    state: State<'_, AppState>,
     name: String,
 ) -> Result<RouterConfig, String> {
-    let dir = backup::backups_dir(&state.data_dir());
-    let bundle = backup::load(&dir, &name)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = backup::backups_dir(&state.data_dir());
+        let bundle = backup::load(&dir, &name)?;
 
-    let current = state
-        .current_engine()
-        .config
-        .lock()
-        .map_err(|_| "Config lock poisoned".to_string())?
-        .clone();
-    backup::create(&dir, BackupKind::PreRestore, &current, &state.app_settings(), &state.presets_snapshot())?;
-    backup::prune_kind(&dir, "prerestore", crate::PRE_RESTORE_BACKUPS_KEPT);
+        let current = state
+            .current_engine()
+            .config
+            .lock()
+            .map_err(|_| "Config lock poisoned".to_string())?
+            .clone();
+        backup::create(&dir, BackupKind::PreRestore, &current, &state.app_settings(), &state.presets_snapshot())?;
+        backup::prune_kind(&dir, "prerestore", crate::PRE_RESTORE_BACKUPS_KEPT);
 
-    let cfg = bundle.config.normalized();
-    let _ = apply_system_virtual_cable_names(&cfg);
-    cfg.save_to_path(&state.config_path)?;
-    state.restart_engine_with(cfg.clone())?;
+        let cfg = bundle.config.normalized();
+        let _ = apply_system_virtual_cable_names(&cfg);
+        cfg.save_to_path(&state.config_path)?;
+        state.restart_engine_with(cfg.clone())?;
 
-    let restored_presets = bundle.presets;
-    state.update_presets(|store| {
-        *store = restored_presets;
-        Ok(())
-    })?;
-    let mut settings = bundle.app_settings;
-    settings.onboarding_completed = true;
-    apply_app_settings(&app, &state, settings)?;
-    logging::info(&format!("Restored backup {name}"));
-    Ok(cfg)
+        let restored_presets = bundle.presets;
+        state.update_presets(|store| {
+            *store = restored_presets;
+            Ok(())
+        })?;
+        let mut settings = bundle.app_settings;
+        settings.onboarding_completed = true;
+        apply_app_settings(&app, &state, settings)?;
+        logging::info(&format!("Restored backup {name}"));
+        Ok(cfg)
+    })
+    .await
+    .map_err(|e| format!("Failed to restore backup: {e}"))?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1494,6 +1612,7 @@ pub fn apply_output_profile(state: State<'_, AppState>, id: String) -> Result<Ro
     let _ = apply_system_virtual_cable_names(&cfg);
     cfg.save_to_path(&state.config_path)?;
     state.restart_engine_with(cfg.clone())?;
+    state.rebind_volume_watcher();
     state.update_presets(|store| {
         store.active_profile_id = Some(profile.id.clone());
         Ok(())
@@ -1521,6 +1640,62 @@ pub fn set_mic_to_monitor(
     let engine = state.current_engine();
     engine.set_mic_to_monitor(enabled);
     state.persist_config(&engine);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_mic_sidetone(
+    state: State<'_, AppState>,
+    enabled: bool,
+    gain: Option<f32>,
+) -> Result<f32, String> {
+    let engine = state.current_engine();
+    let applied_gain = engine.set_mic_sidetone(enabled, gain);
+    state.persist_config(&engine);
+    Ok(applied_gain)
+}
+
+#[tauri::command]
+pub fn set_sidetone_gain(
+    state: State<'_, AppState>,
+    gain: f32,
+) -> Result<f32, String> {
+    let engine = state.current_engine();
+    let applied_gain = engine.set_mic_sidetone_gain(gain);
+    state.persist_config(&engine);
+    Ok(applied_gain)
+}
+
+#[tauri::command]
+pub fn set_mic_sidetone_gain(
+    state: State<'_, AppState>,
+    gain: f32,
+) -> Result<f32, String> {
+    let engine = state.current_engine();
+    let applied_gain = engine.set_mic_sidetone_gain(gain);
+    state.persist_config(&engine);
+    Ok(applied_gain)
+}
+
+#[tauri::command]
+pub fn set_bus_pan(
+    state: State<'_, AppState>,
+    bus: BusId,
+    pan: f32,
+) -> Result<f32, String> {
+    let engine = state.current_engine();
+    let applied = engine.set_bus_pan(bus, pan);
+    state.persist_config(&engine);
+    Ok(applied)
+}
+
+#[tauri::command]
+pub fn set_test_tone(
+    state: State<'_, AppState>,
+    bus: Option<BusId>,
+) -> Result<(), String> {
+    let engine = state.current_engine();
+    engine.set_test_tone(bus);
     Ok(())
 }
 

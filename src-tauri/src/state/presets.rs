@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn default_one() -> f32 {
+    1.0
+}
+
 /// Everything a scene restores. Device selections are deliberately excluded: scenes change how
 /// audio is mixed, never where it is played, so they can be applied live without a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,6 +27,8 @@ pub struct SceneSnapshot {
     pub chat_mix_balance: f32,
     pub master_volume: f32,
     pub mic_to_monitor: bool,
+    #[serde(default = "default_one")]
+    pub mic_sidetone_gain: f32,
     pub process_routing_rules: BTreeMap<String, BusId>,
     #[serde(default)]
     pub process_volumes: BTreeMap<String, f32>,
@@ -38,6 +44,7 @@ impl SceneSnapshot {
             chat_mix_balance: cfg.chat_mix_balance,
             master_volume: cfg.master_volume,
             mic_to_monitor: cfg.mic_to_monitor,
+            mic_sidetone_gain: cfg.mic_sidetone_gain,
             process_routing_rules: cfg.process_routing_rules.clone(),
             process_volumes: cfg.process_volumes.clone(),
             ducking: cfg.ducking.clone(),
@@ -57,6 +64,7 @@ impl SceneSnapshot {
         cfg.chat_mix_balance = self.chat_mix_balance;
         cfg.master_volume = self.master_volume;
         cfg.mic_to_monitor = self.mic_to_monitor;
+        cfg.mic_sidetone_gain = self.mic_sidetone_gain;
         cfg.process_routing_rules = self.process_routing_rules.clone();
         cfg.process_volumes = self.process_volumes.clone();
         cfg.ducking = self.ducking.clone();

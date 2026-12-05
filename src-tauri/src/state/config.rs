@@ -332,6 +332,8 @@ pub struct BusConfig {
     #[serde(default = "default_one")]
     pub volume: f32,
     #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
     pub muted: bool,
     #[serde(rename = "noiseGate", default)]
     pub noise_gate: NoiseGateConfig,
@@ -380,6 +382,7 @@ impl BusConfig {
             noise_suppression: NoiseSuppressionConfig::default(),
             pre_gain_db: 0.0,
             volume: 1.0,
+            pan: 0.0,
             muted: false,
             noise_gate,
             compressor,
@@ -400,6 +403,7 @@ impl BusConfig {
             *band = band.clamped();
         }
         self.volume = self.volume.clamp(0.0, 2.0);
+        self.pan = if self.pan.is_finite() { self.pan.clamp(-1.0, 1.0) } else { 0.0 };
         self.pre_gain_db = self.pre_gain_db.clamp(-24.0, 24.0);
         self.compressor.ratio = self.compressor.ratio.clamp(1.0, 20.0);
         self.compressor.threshold_db = self.compressor.threshold_db.clamp(-60.0, 0.0);
@@ -508,6 +512,8 @@ pub struct RouterConfig {
     pub master_volume: f32,
     #[serde(rename = "micToMonitor", default)]
     pub mic_to_monitor: bool,
+    #[serde(rename = "micSidetoneGain", default = "default_one")]
+    pub mic_sidetone_gain: f32,
     #[serde(rename = "processRoutingRules")]
     pub process_routing_rules: BTreeMap<String, BusId>,
     /// Per-app volume (0.0–2.0, lower-cased exe name). Missing entries mean unity gain.
@@ -544,6 +550,7 @@ impl Default for RouterConfig {
             chat_mix_balance: 0.0,
             master_volume: 1.0,
             mic_to_monitor: false,
+            mic_sidetone_gain: 1.0,
             process_routing_rules,
             process_volumes: BTreeMap::new(),
             ducking: DuckingConfig::default(),
@@ -557,6 +564,11 @@ impl RouterConfig {
         self.stream = self.stream.normalized();
         self.chat_mix_balance = self.chat_mix_balance.clamp(-1.0, 1.0);
         self.master_volume = self.master_volume.clamp(0.0, 2.0);
+        self.mic_sidetone_gain = if self.mic_sidetone_gain.is_finite() {
+            self.mic_sidetone_gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
         for bus in BusId::ALL {
             let entry = self
                 .buses

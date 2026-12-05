@@ -1,15 +1,129 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
   import ToggleRow from "./ToggleRow.svelte";
-  import { BUS_COLORS, type BusId, type DuckingConfig } from "../types";
+  import AppIcon from "./AppIcon.svelte";
+  import StudioIcon from "./StudioIcon.svelte";
+  import {
+    BUS_COLORS,
+    type ActiveAudioProcess,
+    type BusId,
+    type DuckingConfig,
+    type FullRouterStatePayload,
+  } from "../types";
 
   interface Props {
     ducking: DuckingConfig;
     /** Current ducking gain from the engine (1 = not ducking). */
     duckGain: number;
     onChange: (next: DuckingConfig) => void;
+    native?: boolean;
+    processes?: ActiveAudioProcess[];
+    processVolumes?: Record<string, number>;
+    onChangeProcessVolume?: (exeName: string, volume: number) => void;
   }
 
-  let { ducking, duckGain, onChange }: Props = $props();
+  let {
+    ducking,
+    duckGain,
+    onChange,
+    native = false,
+    processes,
+    processVolumes,
+    onChangeProcessVolume,
+  }: Props = $props();
+
+  let fetchedProcesses = $state<ActiveAudioProcess[]>([]);
+  let localVolumes = $state<Record<string, number>>({});
+  let appSearch = $state("");
+
+  onMount(() => {
+    if (!native || processes !== undefined) return;
+    void invoke<FullRouterStatePayload>("get_router_state")
+      .then((state) => {
+        fetchedProcesses = state.processes ?? [];
+        localVolumes = { ...(state.config.processVolumes ?? {}) };
+      })
+      .catch(() => {});
+  });
+
+  const activeProcesses = $derived(processes ?? fetchedProcesses);
+  const volumeMap = $derived(processVolumes ?? localVolumes);
+
+  interface AppVolumeEntry {
+    key: string;
+    exeName: string;
+    displayName: string;
+    bus: BusId;
+    proc: ActiveAudioProcess | null;
+    volume: number;
+  }
+
+  const appEntries = $derived.by<AppVolumeEntry[]>(() => {
+    const byKey = new Map<string, AppVolumeEntry>();
+    for (const proc of activeProcesses) {
+      if (proc.pid === 0 || !proc.exeName) continue;
+      const key = proc.exeName.toLowerCase();
+      if (byKey.has(key)) continue;
+      byKey.set(key, {
+        key,
+        exeName: proc.exeName,
+        displayName: proc.displayName || proc.exeName,
+        bus: proc.assignedBus ?? "Aux",
+        proc,
+        volume: volumeMap[key] ?? 1,
+      });
+    }
+    for (const [key, vol] of Object.entries(volumeMap)) {
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          key,
+          exeName: key,
+          displayName: key,
+          bus: "Aux",
+          proc: null,
+          volume: vol,
+        });
+      }
+    }
+    const q = appSearch.trim().toLowerCase();
+    const list = [...byKey.values()];
+    if (!q) return list;
+    return list.filter(
+      (entry) =>
+        entry.displayName.toLowerCase().includes(q) ||
+        entry.exeName.toLowerCase().includes(q)
+    );
+  });
+
+  const hasCustomVolumes = $derived(Object.keys(volumeMap).length > 0);
+
+  function formatVolume(vol: number): string {
+    return `${Math.round(vol * 100)}%`;
+  }
+
+  function setAppVolume(exeName: string, rawVolume: number) {
+    const clamped = Math.max(0, Math.min(1.5, rawVolume));
+    const volume = Math.abs(clamped - 1) < 0.01 ? 1 : clamped;
+    if (onChangeProcessVolume) {
+      onChangeProcessVolume(exeName, volume);
+      return;
+    }
+    const key = exeName.toLowerCase();
+    const next = { ...localVolumes };
+    if (volume === 1) delete next[key];
+    else next[key] = volume;
+    localVolumes = next;
+    if (native) {
+      void invoke("set_process_volume", { exeName, volume }).catch(() => {});
+    }
+  }
+
+  function resetAllAppVolumes() {
+    for (const key of Object.keys(volumeMap)) {
+      setAppVolume(key, 1);
+    }
+  }
 
   const TRIGGER_BUSES: BusId[] = ["Game", "Chat", "Media", "Aux", "Mic"];
   const TARGET_BUSES: BusId[] = ["Game", "Chat", "Media", "Aux"];
@@ -104,6 +218,76 @@
       </label>
     {/each}
   </div>
+
+  <section class="per-app" aria-label="Per-app volume">
+    <div class="per-app-head">
+      <div>
+        <h4>Per-app volume</h4>
+        <p>Fine-tune individual apps relative to their channel fader. Double-click a slider to reset to 100%.</p>
+      </div>
+      {#if hasCustomVolumes}
+        <button type="button" class="quiet-button" onclick={resetAllAppVolumes}>
+          <StudioIcon name="reset" size={12} /> Reset all
+        </button>
+      {/if}
+    </div>
+
+    {#if activeProcesses.length > 4 || appSearch}
+      <label class="app-search">
+        <StudioIcon name="search" size={13} />
+        <input type="search" placeholder="Filter apps…" aria-label="Filter apps" bind:value={appSearch} />
+      </label>
+    {/if}
+
+    {#if appEntries.length === 0}
+      <p class="per-app-empty">
+        {appSearch ? "No matching apps." : "No active audio apps detected right now."}
+      </p>
+    {:else}
+      <ul class="app-vol-list">
+        {#each appEntries as entry (entry.key)}
+          <li class="app-vol-row">
+            {#if entry.proc}
+              <AppIcon proc={entry.proc} size={26} color={BUS_COLORS[entry.bus]} />
+            {:else}
+              <span class="app-vol-fallback" style={`color:${BUS_COLORS[entry.bus]}`}>
+                <StudioIcon name="volume" size={14} />
+              </span>
+            {/if}
+            <div class="app-vol-meta">
+              <strong title={entry.displayName}>{entry.displayName}</strong>
+              <small title={entry.exeName}>{entry.exeName} · {entry.bus}</small>
+            </div>
+            <div class="app-vol-control">
+              <input
+                type="range"
+                class="horizontal-range"
+                min="0"
+                max="1.5"
+                step="0.01"
+                value={entry.volume}
+                aria-label={`${entry.displayName} volume`}
+                aria-valuetext={formatVolume(entry.volume)}
+                data-tooltip={`App volume: ${formatVolume(entry.volume)}. Double-click to reset.`}
+                oninput={(e) => setAppVolume(entry.exeName, Number(e.currentTarget.value))}
+                ondblclick={() => setAppVolume(entry.exeName, 1)}
+              />
+              <output>{formatVolume(entry.volume)}</output>
+              <button
+                type="button"
+                class="icon-button"
+                aria-label={`Reset ${entry.displayName} volume`}
+                disabled={Math.abs(entry.volume - 1) < 0.01}
+                onclick={() => setAppVolume(entry.exeName, 1)}
+              >
+                <StudioIcon name="reset" size={12} />
+              </button>
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
 </div>
 
 <style>
@@ -128,5 +312,29 @@
   .slider-head output { font-variant-numeric: tabular-nums; color: var(--text-secondary); font-size: 11px; }
   .slider small { font-size: 10px; color: var(--text-muted); line-height: 1.4; }
   .is-off { opacity: 0.55; }
-  @media (max-width: 760px) { .bus-pickers, .sliders { grid-template-columns: 1fr; } }
+
+  .per-app { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .per-app-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .per-app-head h4 { margin: 0 0 3px; font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted); }
+  .per-app-head p { margin: 0; font-size: 10.5px; color: var(--text-muted); line-height: 1.45; }
+  .app-search { display: flex; align-items: center; gap: 8px; padding: 7px 11px; border-radius: 9px; background: var(--panel-inset); border: 1px solid var(--line); color: var(--text-muted); }
+  .app-search input { width: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 11.5px; }
+  .per-app-empty { margin: 0; padding: 12px 14px; border-radius: 10px; font-size: 11px; color: var(--text-muted); background: var(--panel-raised); border: 1px solid var(--line); }
+
+  .app-vol-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .app-vol-row { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(170px, 230px); align-items: center; gap: 11px; padding: 9px 12px; border-radius: 11px; background: var(--panel-raised); border: 1px solid var(--line); }
+  .app-vol-fallback { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; background: var(--control); }
+  .app-vol-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .app-vol-meta strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-vol-meta small { font-size: 10px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-vol-control { display: flex; align-items: center; gap: 8px; }
+  .app-vol-control .horizontal-range { margin: 0; flex: 1; min-width: 80px; }
+  .app-vol-control output { min-width: 36px; text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+  .app-vol-control .icon-button { width: 26px; height: 26px; }
+
+  @media (max-width: 760px) {
+    .bus-pickers, .sliders { grid-template-columns: 1fr; }
+    .app-vol-row { grid-template-columns: auto minmax(0, 1fr); }
+    .app-vol-control { grid-column: 1 / -1; }
+  }
 </style>

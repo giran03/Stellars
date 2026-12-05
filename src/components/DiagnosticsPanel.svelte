@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import StudioIcon from "./StudioIcon.svelte";
+  import { BUS_COLORS, type BusId } from "../types";
+
+  const ALL_BUSES: BusId[] = ["Game", "Chat", "Media", "Aux", "Mic"];
 
   interface DeviceHealth {
     slot: string;
@@ -196,6 +199,25 @@
   /** The restore stops routing, so it needs a second click. */
   let restoreArmed = $state(false);
   let restoreTimer: ReturnType<typeof setTimeout> | undefined;
+  let testingBus = $state<BusId | null>(null);
+
+  async function toggleTestBus(bus: BusId) {
+    const next: BusId | null = testingBus === bus ? null : bus;
+    testingBus = next;
+    try {
+      await invoke("set_test_tone", { bus: next });
+    } catch (err) {
+      testingBus = null;
+      error = String(err);
+    }
+  }
+
+  onDestroy(() => {
+    clearTimeout(restoreTimer);
+    if (testingBus !== null && native) {
+      void invoke("set_test_tone", { bus: null }).catch(() => {});
+    }
+  });
 
   async function restoreAudio() {
     if (!restoreArmed) {
@@ -291,6 +313,26 @@
       </button>
     </div>
 
+    <section class="diag-section" aria-label="Signal test">
+      <h4>Signal test</h4>
+      <div class="test-bus-row">
+        {#each ALL_BUSES as bus}
+          {@const activeTest = testingBus === bus}
+          <button
+            type="button"
+            class="quiet-button test-bus-btn"
+            class:active={activeTest}
+            aria-pressed={activeTest}
+            style={`--bus-color:${BUS_COLORS[bus]}`}
+            onclick={() => toggleTestBus(bus)}
+          >
+            <StudioIcon name={activeTest ? "pause" : "volume"} size={13} />
+            {bus}
+          </button>
+        {/each}
+      </div>
+    </section>
+
     <section class="diag-section" aria-label="Repair">
       <h4>Repair</h4>
       <p class="repair-note">Stops Stellars’ routing and puts Windows audio back the way it was before Stellars: every app plays to its normal device, a muted silent sink is unmuted and your original default speakers and microphone return. Your assignments are kept; resume routing when you’re ready.</p>
@@ -338,6 +380,13 @@
 
   .log { margin: 0; max-height: 190px; overflow: auto; padding: 12px; border-radius: 10px; font: 10.5px/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-secondary); background: var(--panel-inset); border: 1px solid var(--line); }
   .diag-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .test-bus-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .test-bus-btn { border: 1px solid var(--line); }
+  .test-bus-btn.active {
+    border-color: var(--bus-color);
+    color: var(--bus-color);
+    background: color-mix(in srgb, var(--bus-color) 16%, transparent);
+  }
   .repair-note { margin: 0 0 10px; font-size: 11px; line-height: 1.55; color: var(--text-muted); }
   .diag :global(.quiet-button.armed) { background: #f08c7f26; color: #ffb4aa; }
   :global(:root[data-theme="light"]) .diag :global(.quiet-button.armed) { color: #a3342a; }

@@ -239,7 +239,7 @@ export interface AllBusMetersPayload {
   duckGain?: number;
   stream: StereoMeterSnapshot;
   streamRunning: boolean;
-  streamError: string | null;
+  streamError?: string | null;
   game: StereoMeterSnapshot;
   chat: StereoMeterSnapshot;
   media: StereoMeterSnapshot;

@@ -15,7 +15,8 @@
   import { listen } from "@tauri-apps/api/event";
   import { installBackgroundSaver, type BackgroundSaver } from "./backgroundSaver";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import PresetsMenu from "./components/PresetsMenu.svelte";
+  import TitleBar from "./components/TitleBar.svelte";
+  import { getCachedConfig, getCachedEndpoints, saveCachedRouterState } from "./routerCache";
   import { appSettings, isNativeApp, loadAppSettings, updateAppSettings } from "./appSettings.svelte";
   import { startUpdates } from "./updates.svelte";
   import { loadPresets } from "./presets.svelte";
@@ -486,8 +487,8 @@
 
   const zeroMeter = { peakLeft: 0, peakRight: 0, rmsLeft: 0, rmsRight: 0 };
 
-  let config: RouterConfig = $state(createFallbackConfig());
-  let endpoints: AudioEndpointInfo[] = $state(createFallbackEndpoints());
+  let config: RouterConfig = $state((isNativeApp() ? getCachedConfig() : null) ?? createFallbackConfig());
+  let endpoints: AudioEndpointInfo[] = $state((isNativeApp() ? getCachedEndpoints() : null) ?? createFallbackEndpoints());
   let processes: ActiveAudioProcess[] = $state(createFallbackProcesses());
   let diagnostics: DiagnosticsSnapshot = $state({
     masterRunning: true,
@@ -533,6 +534,7 @@
   let toastText: string | null = $state(null);
   let streamSaving = $state(false);
   let streamError = $state<string | null>(null);
+  let backendStreamError = $state<string | null>(null);
   let backendCableStatus = $state<VirtualCableStatusPayload | null>(null);
   let cableInstalling = $state(false);
   let cableAutoRouting = $state(false);
@@ -610,6 +612,7 @@
       if (payload.cableStatus) {
         backendCableStatus = payload.cableStatus;
       }
+      saveCachedRouterState(payload.config, payload.endpoints);
       isTauriConnected = true;
     } catch {
       isTauriConnected = false;
@@ -1347,6 +1350,16 @@
         showToast("Windows audio restored · Stellars routing is paused. Resume it in Settings → Diagnostics.");
       })
     );
+    track(
+      listen<string | null | { error?: string | null; streamError?: string | null }>("stream-error-changed", (event) => {
+        const payload = event.payload;
+        if (payload === null || typeof payload === "string") {
+          backendStreamError = payload;
+        } else if (payload && typeof payload === "object") {
+          backendStreamError = payload.streamError ?? payload.error ?? null;
+        }
+      })
+    );
     void startUpdates((release) =>
       showToast(`Stellars ${release.version} is available`, { label: "View", run: () => openSettings("updates") })
     );
@@ -1497,72 +1510,20 @@
       diagnostics.callbackCount += 6;
     }, 65);
 
-    if (isTauriConnected) {
-      void checkMaximized();
-      void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
-        const win = getCurrentWindow();
-        void win.isMaximized().then((m) => (isMaximized = m));
-        win.onResized(() => {
-          void win.isMaximized().then((m) => (isMaximized = m));
-        });
-      });
-    }
+    const onVisibilityChange = () => {
+      if (document.hidden && isTauriConnected) {
+        saveCachedRouterState(config, endpoints);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       clearInterval(procTimer);
       clearInterval(simTimer);
       backgroundSaver?.dispose();
     };
   });
-
-  let isMaximized = $state(false);
-
-  async function checkMaximized() {
-    if (!isTauriConnected) return;
-    try {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      isMaximized = await getCurrentWindow().isMaximized();
-    } catch {
-      try {
-        isMaximized = await invoke<boolean>("window_is_maximized");
-      } catch {}
-    }
-  }
-
-  async function handleMinimize() {
-    if (!isTauriConnected) {
-      showToast("Window minimize is available in the desktop app");
-      return;
-    }
-    try {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().minimize();
-    } catch {
-      try {
-        await invoke("window_minimize");
-      } catch (err) {
-        console.error("Minimize error:", err);
-      }
-    }
-  }
-
-  async function handleToggleMaximize() {
-    if (!isTauriConnected) {
-      showToast("Window maximize is available in the desktop app");
-      return;
-    }
-    try {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().toggleMaximize();
-      await checkMaximized();
-    } catch {
-      try {
-        isMaximized = await invoke<boolean>("window_toggle_maximize");
-      } catch (err) {
-        console.error("Toggle maximize error:", err);
-      }
-    }
-  }
 
   async function handleClose() {
     if (!isTauriConnected) {
@@ -1570,7 +1531,6 @@
       return;
     }
     try {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
       await getCurrentWindow().close();
     } catch {
       try {
@@ -1579,16 +1539,6 @@
         console.error("Close error:", err);
       }
     }
-  }
-
-  function handleHeaderPointerDown(e: PointerEvent) {
-    if (e.button !== 0 || e.detail > 1) return; // double-click toggles maximize instead
-    if ((e.target as HTMLElement)?.closest("button, a, input, select, textarea, label, [role='menu'], [role='switch']")) return;
-    if (!isTauriConnected) return;
-    // Must be called synchronously inside the press: Windows ignores a drag started after an await.
-    try {
-      void getCurrentWindow().startDragging().catch(() => {});
-    } catch {}
   }
 
   function scrollToTop(e?: MouseEvent) {
@@ -1601,11 +1551,6 @@
     if (window.location.hash) {
       history.replaceState(null, "", window.location.pathname + window.location.search);
     }
-  }
-
-  function handleHeaderDblClick(e: MouseEvent) {
-    if ((e.target as HTMLElement)?.closest("button, a, input, select")) return;
-    void handleToggleMaximize();
   }
 </script>
 
@@ -1622,98 +1567,19 @@
     onScrollTop={scrollToTop}
   />
   <main class="workspace">
-    <header
-      id="top"
-      class="console-header"
-      role="region"
-      aria-label="Console header"
-      onpointerdown={handleHeaderPointerDown}
-      ondblclick={handleHeaderDblClick}
-    >
-      <a href="#top" class="wordmark" data-tauri-drag-region="false" onclick={scrollToTop}>stellars</a>
-      <div class="header-center">
-        <span class="status-dot" class:standby={!isTauriConnected||!diagnostics.masterRunning}></span>
-        {isTauriConnected?(diagnostics.masterRunning?'Audio engine connected':'Engine standby'):'Browser preview'}
-        <span class="header-separator"></span>
-        <span>48 kHz / Stereo</span>
-        <span class="header-separator"></span>
-        <span>{cableStatus.vbCableInstalled?'VB-CABLE ready':'Virtual cable setup available'}</span>
-      </div>
-      <div class="header-actions">
-        <button
-          type="button"
-          class="theme-toggle-switch"
-          class:is-light={theme === "light"}
-          role="switch"
-          aria-checked={theme === "light"}
-          aria-label={theme === "dark" ? "Switch to light theme (Alt+T)" : "Switch to dark theme (Alt+T)"}
-          data-tooltip={theme === "dark" ? "Switch to light theme (Alt+T)" : "Switch to dark theme (Alt+T)"}
-          onclick={toggleTheme}
-        >
-          <span class="theme-switch-track">
-            <span class="theme-switch-icon sun" aria-hidden="true">
-              <StudioIcon name="sun" size={12}/>
-            </span>
-            <span class="theme-switch-icon moon" aria-hidden="true">
-              <StudioIcon name="moon" size={12}/>
-            </span>
-            <span class="theme-switch-thumb" aria-hidden="true">
-              <span class="thumb-icon sun-icon">
-                <StudioIcon name="sun" size={12}/>
-              </span>
-              <span class="thumb-icon moon-icon">
-                <StudioIcon name="moon" size={12}/>
-              </span>
-            </span>
-          </span>
-        </button>
-        <PresetsMenu native={isTauriConnected} onApplied={handlePresetApplied} onNotify={showToast} onManage={() => openSettings("presets")} />
-        <button class="header-reset-button" aria-label="Reset routes" data-tooltip="Reset all routed apps to system playback and clear saved routing rules." onclick={promptResetAllRoutes}>
-          <StudioIcon name="reset" size={15}/>
-        </button>
-        <div class="window-controls" role="group" aria-label="Window controls">
-          <button
-            type="button"
-            class="win-btn win-minimize"
-            aria-label="Minimize"
-            data-tooltip="Minimize"
-            onclick={handleMinimize}
-          >
-            <svg width="10" height="2" viewBox="0 0 10 2" fill="currentColor" aria-hidden="true">
-              <rect width="10" height="1.5" rx="0.75" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="win-btn win-maximize"
-            aria-label={isMaximized ? "Restore" : "Maximize"}
-            data-tooltip={isMaximized ? "Restore" : "Maximize"}
-            onclick={handleToggleMaximize}
-          >
-            {#if isMaximized}
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1" aria-hidden="true">
-                <path d="M3 4.5V2h5v5H5.5m-3 0v4h5v-4z" />
-              </svg>
-            {:else}
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1" aria-hidden="true">
-                <rect x="1" y="1" width="8" height="8" rx="1" />
-              </svg>
-            {/if}
-          </button>
-          <button
-            type="button"
-            class="win-btn win-close"
-            aria-label="Close"
-            data-tooltip="Close"
-            onclick={handleClose}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true">
-              <path d="M1.5 1.5l7 7M8.5 1.5l-7 7" />
-            </svg>
-          </button>
-        </div>
-      </div>
-    </header>
+    <TitleBar
+      {isTauriConnected}
+      masterRunning={diagnostics.masterRunning}
+      vbCableInstalled={cableStatus.vbCableInstalled}
+      {theme}
+      onToggleTheme={toggleTheme}
+      onScrollTop={scrollToTop}
+      onPresetApplied={handlePresetApplied}
+      onNotify={showToast}
+      onOpenPresetsSettings={() => openSettings("presets")}
+      onPromptResetAllRoutes={promptResetAllRoutes}
+      onClose={handleClose}
+    />
     {#if !isTauriConnected}<div class="page-heading"><div class="heading-actions"><span class="preview-label">Interactive preview</span><button class="quiet-button" aria-pressed={simulateTelemetry} onclick={()=>{simulateTelemetry=!simulateTelemetry;showToast(simulateTelemetry?'Preview meters playing':'Preview meters paused');}}><StudioIcon name={simulateTelemetry?'pause':'play'} size={13}/>{simulateTelemetry?'Pause preview':'Play preview'}</button></div></div>{/if}
     <div class="engine-status" role="status"><span>{statusMessage}</span><span>Mic {isTauriConnected?(diagnostics.micRunning?'active':'standby'):'demo'} · Underruns {diagnostics.underrunCount}</span></div>
   <MixerView
@@ -1752,7 +1618,7 @@
     {#snippet streamOutput()}
       <StreamPanel stream={config.stream} {endpoints} {processes}
         meter={meters.stream} running={meters.streamRunning} native={isTauriConnected}
-        saving={streamSaving} error={streamError ?? meters.streamError}
+        saving={streamSaving} error={streamError ?? backendStreamError ?? meters.streamError ?? null}
         reservedOutputs={[config.masterOutputDeviceId, config.dummySinkDeviceId, config.virtualMicOutputDeviceId]}
         cableInstalling={cableInstalling}
         {streamMonitoring}

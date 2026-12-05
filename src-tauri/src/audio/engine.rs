@@ -20,7 +20,7 @@ use crate::state::config::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::w;
@@ -75,10 +75,78 @@ pub fn soft_limit_sample(x: f32) -> f32 {
     (x / LIMITER_CEILING).tanh() * LIMITER_CEILING
 }
 
-/// Lock-free atomic scalar parameters for a single bus (`Pre-Gain`, `Post-Gain`, `Mute`).
+const TEST_TONE_OFF: u8 = u8::MAX;
+
+/// Zero-allocation, lock-free pink noise generator (Paul Kellet's economy filter + xorshift32).
+/// Outputs mono-correlated stereo at ~-18 dBFS RMS so both EQ and stereo pan are easy to audition.
+struct PinkNoiseGenerator {
+    rng: u32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    b3: f32,
+    b4: f32,
+    b5: f32,
+    b6: f32,
+}
+
+impl PinkNoiseGenerator {
+    const fn new() -> Self {
+        Self {
+            rng: 0x6D2B_79F5,
+            b0: 0.0,
+            b1: 0.0,
+            b2: 0.0,
+            b3: 0.0,
+            b4: 0.0,
+            b5: 0.0,
+            b6: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn next_sample(&mut self) -> f32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        // Map u32 to [-1.0, 1.0]
+        let white = (x as f32) * (2.0 / u32::MAX as f32) - 1.0;
+        self.b0 = 0.99886 * self.b0 + white * 0.0555179;
+        self.b1 = 0.99332 * self.b1 + white * 0.0750759;
+        self.b2 = 0.96900 * self.b2 + white * 0.1538520;
+        self.b3 = 0.86650 * self.b3 + white * 0.3104856;
+        self.b4 = 0.55000 * self.b4 + white * 0.5329522;
+        self.b5 = -0.7616 * self.b5 - white * 0.0168980;
+        let pink = self.b0 + self.b1 + self.b2 + self.b3 + self.b4 + self.b5 + self.b6 + white * 0.5362;
+        self.b6 = white * 0.115926;
+        pink * 0.035
+    }
+
+    #[inline]
+    fn add_interleaved(&mut self, interleaved_stereo: &mut [f32]) {
+        for frame in interleaved_stereo.chunks_exact_mut(2) {
+            let s = self.next_sample();
+            frame[0] += s;
+            frame[1] += s;
+        }
+    }
+}
+
+/// Computes `(left_gain, right_gain)` stereo balance gains for `pan` in `[-1.0, 1.0]`.
+#[inline(always)]
+pub fn compute_pan_gains(pan: f32) -> (f32, f32) {
+    let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    (1.0 - p.max(0.0), 1.0 + p.min(0.0))
+}
+
+/// Lock-free atomic scalar parameters for a single bus (`Pre-Gain`, `Post-Gain`, `Pan`, `Mute`).
 pub struct AtomicBusScalars {
     pre_gain_lin: AtomicU32,
     post_gain_lin: AtomicU32,
+    pan_left: AtomicU32,
+    pan_right: AtomicU32,
     muted: AtomicBool,
 }
 
@@ -87,6 +155,8 @@ impl AtomicBusScalars {
         let s = Arc::new(Self {
             pre_gain_lin: AtomicU32::new(1.0_f32.to_bits()),
             post_gain_lin: AtomicU32::new(1.0_f32.to_bits()),
+            pan_left: AtomicU32::new(1.0_f32.to_bits()),
+            pan_right: AtomicU32::new(1.0_f32.to_bits()),
             muted: AtomicBool::new(false),
         });
         s.update_from_config(cfg);
@@ -98,6 +168,9 @@ impl AtomicBusScalars {
         self.pre_gain_lin.store(pre_lin.to_bits(), Ordering::Relaxed);
         self.post_gain_lin
             .store(cfg.volume.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        let (pan_l, pan_r) = compute_pan_gains(cfg.pan);
+        self.pan_left.store(pan_l.to_bits(), Ordering::Relaxed);
+        self.pan_right.store(pan_r.to_bits(), Ordering::Relaxed);
         self.muted.store(cfg.muted, Ordering::Relaxed);
     }
 
@@ -113,6 +186,14 @@ impl AtomicBusScalars {
         } else {
             f32::from_bits(self.post_gain_lin.load(Ordering::Relaxed))
         }
+    }
+
+    #[inline(always)]
+    pub fn pan_gains(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.pan_left.load(Ordering::Relaxed)),
+            f32::from_bits(self.pan_right.load(Ordering::Relaxed)),
+        )
     }
 }
 
@@ -159,9 +240,13 @@ impl RealTimeBusStrip {
     #[inline]
     fn process_output_fader(&self, interleaved_stereo: &mut [f32]) {
         let post = self.scalars.post_gain();
-        if (post - 1.0).abs() > 1e-5 {
-            for s in interleaved_stereo.iter_mut() {
-                *s *= post;
+        let (pan_l, pan_r) = self.scalars.pan_gains();
+        let gain_l = post * pan_l;
+        let gain_r = post * pan_r;
+        if (gain_l - 1.0).abs() > 1e-5 || (gain_r - 1.0).abs() > 1e-5 {
+            for frame in interleaved_stereo.chunks_exact_mut(2) {
+                frame[0] *= gain_l;
+                frame[1] *= gain_r;
             }
         }
     }
@@ -247,6 +332,8 @@ pub struct AudioRouterEngine {
     pub config: Mutex<RouterConfig>,
     pub stream: Mutex<super::stream::StreamOutput>,
     pub mic_to_monitor_atomic: Arc<AtomicBool>,
+    pub mic_sidetone_gain_atomic: Arc<AtomicU32>,
+    pub test_tone_bus: Arc<AtomicU8>,
     stream_mic_commands: Mutex<Producer<PidRingProducer>>,
     bus_controls: Mutex<BTreeMap<BusId, BusControlHandle>>,
     chat_mix_atomic: Arc<AtomicU32>,
@@ -279,6 +366,9 @@ impl AudioRouterEngine {
         let chat_mix_atomic = Arc::new(AtomicU32::new(initial_config.chat_mix_balance.to_bits()));
         let master_vol_atomic = Arc::new(AtomicU32::new(initial_config.master_volume.to_bits()));
         let mic_to_monitor_atomic = Arc::new(AtomicBool::new(initial_config.mic_to_monitor));
+        let mic_sidetone_gain_atomic =
+            Arc::new(AtomicU32::new(initial_config.mic_sidetone_gain.to_bits()));
+        let test_tone_bus = Arc::new(AtomicU8::new(TEST_TONE_OFF));
         let (monitor_mic_tx, monitor_mic_rx) = create_pid_ring_stream(0, BusId::Mic);
 
         let mut bus_controls = BTreeMap::new();
@@ -349,6 +439,8 @@ impl AudioRouterEngine {
         let chat_mix_clone = Arc::clone(&chat_mix_atomic);
         let master_vol_clone = Arc::clone(&master_vol_atomic);
         let mic_to_mon_clone = Arc::clone(&mic_to_monitor_atomic);
+        let mic_sidetone_gain_clone = Arc::clone(&mic_sidetone_gain_atomic);
+        let test_tone_master = Arc::clone(&test_tone_bus);
         let duck_params = AtomicDuckParams::new(&initial_config.ducking);
         let duck_clone = Arc::clone(&duck_params);
 
@@ -363,6 +455,8 @@ impl AudioRouterEngine {
                     chat_mix_clone,
                     master_vol_clone,
                     mic_to_mon_clone,
+                    mic_sidetone_gain_clone,
+                    test_tone_master,
                     duck_clone,
                     meters_clone,
                     diag_clone,
@@ -377,6 +471,7 @@ impl AudioRouterEngine {
             let mic_stop_clone = Arc::clone(&mic_stop);
             let meters_mic = Arc::clone(&meters);
             let diag_mic = Arc::clone(&diagnostics);
+            let test_tone_mic = Arc::clone(&test_tone_bus);
 
             thread::Builder::new()
                 .name("sonar-mic-wasapi-pipeline".to_string())
@@ -392,6 +487,7 @@ impl AudioRouterEngine {
                         stream_mic_commands_rx,
                         monitor_mic_tx,
                         stream_mic_post_fader,
+                        test_tone_mic,
                     );
                 })
                 .ok()
@@ -407,6 +503,8 @@ impl AudioRouterEngine {
             chat_mix_atomic,
             master_vol_atomic,
             mic_to_monitor_atomic,
+            mic_sidetone_gain_atomic,
+            test_tone_bus,
             meters,
             diagnostics,
             duck_params,
@@ -463,11 +561,49 @@ impl AudioRouterEngine {
     }
 
     pub fn set_mic_to_monitor(&self, enabled: bool) {
-        self.meters.set_monitor_mic_gain(1.0);
         self.mic_to_monitor_atomic.store(enabled, Ordering::Relaxed);
         if let Ok(mut cfg) = self.config.lock() {
             cfg.mic_to_monitor = enabled;
         }
+    }
+
+    pub fn set_mic_sidetone_gain(&self, gain: f32) -> f32 {
+        let clamped = if gain.is_finite() { gain.clamp(0.0, 2.0) } else { 1.0 };
+        self.mic_sidetone_gain_atomic
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.mic_sidetone_gain = clamped;
+        }
+        clamped
+    }
+
+    pub fn set_mic_sidetone(&self, enabled: bool, gain: Option<f32>) -> f32 {
+        self.set_mic_to_monitor(enabled);
+        if let Some(g) = gain {
+            self.set_mic_sidetone_gain(g)
+        } else {
+            f32::from_bits(self.mic_sidetone_gain_atomic.load(Ordering::Relaxed))
+        }
+    }
+
+    pub fn set_test_tone(&self, bus: Option<BusId>) {
+        let val = bus.map_or(TEST_TONE_OFF, |b| b.index() as u8);
+        self.test_tone_bus.store(val, Ordering::Relaxed);
+    }
+
+    pub fn set_bus_pan(&self, bus: BusId, pan: f32) -> f32 {
+        let clamped = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+        if let Ok(mut cfg) = self.config.lock() {
+            if let Some(b) = cfg.buses.get_mut(&bus) {
+                b.pan = clamped;
+                if let Ok(ctrls) = self.bus_controls.lock() {
+                    if let Some(ctrl) = ctrls.get(&bus) {
+                        ctrl.scalars.update_from_config(b);
+                    }
+                }
+            }
+        }
+        clamped
     }
 
     pub fn set_master_volume(&self, volume: f32) {
@@ -645,6 +781,7 @@ impl AudioRouterEngine {
         for bus in BusId::ALL {
             if let Some(b) = target.buses.get(&bus) {
                 self.update_bus_volume_mute(bus, b.volume, b.muted, b.pre_gain_db);
+                self.set_bus_pan(bus, b.pan);
                 for (index, band) in b.eq_bands.iter().enumerate() {
                     self.update_eq_band(bus, index, *band);
                 }
@@ -655,6 +792,7 @@ impl AudioRouterEngine {
         self.set_chat_mix(target.chat_mix_balance);
         self.set_master_volume(target.master_volume);
         self.set_mic_to_monitor(target.mic_to_monitor);
+        self.set_mic_sidetone_gain(target.mic_sidetone_gain);
         self.update_ducking(target.ducking.clone());
         if let Ok(mut cfg) = self.config.lock() {
             cfg.process_routing_rules = target.process_routing_rules.clone();
@@ -877,14 +1015,16 @@ impl AudioRouterEngine {
         Ok(processes)
     }
 
+    /// Lock-free, allocation-free 60 Hz meter snapshot.
     pub fn meters_snapshot(&self) -> AllBusMetersPayload {
-        let mut snapshot = self.meters.snapshot();
-        snapshot.stream_error = self
-            .stream
+        self.meters.snapshot()
+    }
+
+    pub fn stream_error(&self) -> Option<String> {
+        self.stream
             .lock()
             .ok()
-            .and_then(|output| output.error.lock().ok().and_then(|error| error.clone()));
-        snapshot
+            .and_then(|output| output.error.lock().ok().and_then(|error| error.clone()))
     }
 
     pub fn shutdown(&self) {
@@ -934,6 +1074,8 @@ fn run_master_render_thread(
     chat_mix_atomic: Arc<AtomicU32>,
     master_vol_atomic: Arc<AtomicU32>,
     mic_to_monitor_atomic: Arc<AtomicBool>,
+    mic_sidetone_gain_atomic: Arc<AtomicU32>,
+    test_tone_bus: Arc<AtomicU8>,
     duck_params: Arc<AtomicDuckParams>,
     meters: Arc<SharedMeterBank>,
     diagnostics: Arc<EngineDiagnostics>,
@@ -954,6 +1096,7 @@ fn run_master_render_thread(
         let mut pid_scratch = [0.0_f32; MAX_BLOCK_SAMPLES];
         let mut monitor_mic_resampler = AdaptiveResampler::new();
         let mut duck = DuckState::new();
+        let mut pink_noise = PinkNoiseGenerator::new();
         // Indices 0..4 = Game/Chat/Media/Aux buses, 4 = master.
         let mut lufs_meters: [LufsMeter; 5] = std::array::from_fn(|_| LufsMeter::new());
 
@@ -971,6 +1114,9 @@ fn run_master_render_thread(
             &chat_mix_atomic,
             &master_vol_atomic,
             &mic_to_monitor_atomic,
+            &mic_sidetone_gain_atomic,
+            &test_tone_bus,
+            &mut pink_noise,
             &duck_params,
             &mut duck,
             &mut lufs_meters,
@@ -1002,6 +1148,9 @@ unsafe fn master_wasapi_loop(
     chat_mix_atomic: &AtomicU32,
     master_vol_atomic: &AtomicU32,
     mic_to_monitor_atomic: &AtomicBool,
+    mic_sidetone_gain_atomic: &AtomicU32,
+    test_tone_bus: &AtomicU8,
+    pink_noise: &mut PinkNoiseGenerator,
     duck_params: &AtomicDuckParams,
     duck: &mut DuckState,
     lufs_meters: &mut [LufsMeter; 5],
@@ -1124,7 +1273,9 @@ unsafe fn master_wasapi_loop(
             &mut monitor_mic_scratch[..sample_len],
         );
         let mic_to_mon = mic_to_monitor_atomic.load(Ordering::Relaxed);
-        let mic_monitor_gain = meters.monitor_mic_gain();
+        let mic_monitor_gain =
+            meters.monitor_mic_gain() * f32::from_bits(mic_sidetone_gain_atomic.load(Ordering::Relaxed));
+        let active_test_tone = test_tone_bus.load(Ordering::Relaxed);
 
         // 2. Zero the 4 bus buffers for this callback slice
         for bus_buf in bus_buffers.iter_mut() {
@@ -1166,9 +1317,12 @@ unsafe fn master_wasapi_loop(
             }
         }
 
-        // 4. Run per-bus DSP chains (Pre-Gain -> 10-Band PEQ -> Gate/Comp -> Post-Gain/Mute) & meters
+        // 4. Run per-bus DSP chains (Pre-Gain -> 10-Band PEQ -> Gate/Comp -> Post-Gain/Pan/Mute) & meters
         for bus_idx in 0..4 {
             let slice = &mut bus_buffers[bus_idx][..sample_len];
+            if active_test_tone as usize == bus_idx {
+                pink_noise.add_interleaved(slice);
+            }
             bus_strips[bus_idx].process_buffer(slice);
             meters.buses[bus_idx].set_reductions(bus_strips[bus_idx].reductions());
             meters.buses[bus_idx].update_from_interleaved(slice);
@@ -1245,6 +1399,7 @@ fn run_mic_pipeline_thread(
     mut stream_mic_commands: Consumer<PidRingProducer>,
     mut monitor_mic_tx: PidRingProducer,
     stream_mic_post_fader: Arc<AtomicBool>,
+    test_tone_bus: Arc<AtomicU8>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1263,6 +1418,7 @@ fn run_mic_pipeline_thread(
             &mut stream_mic_commands,
             &mut monitor_mic_tx,
             &stream_mic_post_fader,
+            &test_tone_bus,
         );
 
         diagnostics.mic_running.store(false, Ordering::Release);
@@ -1284,7 +1440,9 @@ unsafe fn mic_wasapi_loop(
     stream_mic_commands: &mut Consumer<PidRingProducer>,
     monitor_mic_tx: &mut PidRingProducer,
     stream_mic_post_fader: &AtomicBool,
+    test_tone_bus: &AtomicU8,
 ) -> Result<(), String> {
+    let mut pink_noise = PinkNoiseGenerator::new();
     let mic_device = resolve_mmdevice(physical_mic_id, eCapture)?;
     let mic_client: IAudioClient = mic_device
         .Activate(CLSCTX_ALL, None)
@@ -1410,6 +1568,9 @@ unsafe fn mic_wasapi_loop(
             let _ = capture_client.ReleaseBuffer(frames_read);
 
             // Share Mic DSP, then split independent Stream and Virtual Mic output levels.
+            if test_tone_bus.load(Ordering::Relaxed) as usize == BusId::Mic.index() {
+                pink_noise.add_interleaved(&mut scratch[..samples]);
+            }
             mic_strip.process_pre_fader(&mut scratch[..samples]);
             let stream_uses_virtual_mic = stream_mic_post_fader.load(Ordering::Relaxed);
             if !stream_uses_virtual_mic {
@@ -1497,5 +1658,32 @@ mod tests {
         let (g_game, g_chat) = compute_chat_mix_gains(0.5);
         assert!((g_game - 0.25).abs() < 1e-6);
         assert!((g_chat - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_compute_pan_gains() {
+        let (l, r) = compute_pan_gains(0.0);
+        assert!((l - 1.0).abs() < 1e-6 && (r - 1.0).abs() < 1e-6);
+
+        let (l, r) = compute_pan_gains(-1.0);
+        assert!((l - 1.0).abs() < 1e-6 && r.abs() < 1e-6);
+
+        let (l, r) = compute_pan_gains(1.0);
+        assert!(l.abs() < 1e-6 && (r - 1.0).abs() < 1e-6);
+
+        let (l, r) = compute_pan_gains(0.5);
+        assert!((l - 0.5).abs() < 1e-6 && (r - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_pink_noise_generator_finite_and_mono() {
+        let mut gen = PinkNoiseGenerator::new();
+        let mut buf = [0.0_f32; 256];
+        gen.add_interleaved(&mut buf);
+        for frame in buf.chunks_exact(2) {
+            assert!(frame[0].is_finite() && frame[1].is_finite());
+            assert!((frame[0] - frame[1]).abs() < 1e-6);
+        }
+        assert!(buf.iter().any(|&s| s.abs() > 1e-4));
     }
 }

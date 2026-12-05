@@ -1,6 +1,6 @@
 use crate::dsp::biquad::{BiquadCoeffs, StereoBiquad};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Floor reported for silence (LUFS).
 pub const SILENCE_LUFS: f32 = -100.0;
@@ -74,7 +74,7 @@ pub struct AllBusMetersPayload {
     pub stream: StereoMeterSnapshot,
     #[serde(rename = "streamRunning")]
     pub stream_running: bool,
-    #[serde(rename = "streamError")]
+    #[serde(rename = "streamError", default, skip_serializing_if = "Option::is_none")]
     pub stream_error: Option<String>,
     pub game: StereoMeterSnapshot,
     pub chat: StereoMeterSnapshot,
@@ -313,6 +313,8 @@ impl LufsMeter {
 pub struct SharedMeterBank {
     pub stream: AtomicStereoMeter,
     pub stream_running: AtomicBool,
+    /// Bumped whenever `StreamOutput::error` changes so 60 Hz meter snapshots never lock or clone it.
+    pub stream_error_seq: AtomicU64,
     /// Per-channel contribution to the stream mix.
     pub stream_sends: [AtomicStereoMeter; 5],
     pub buses: [AtomicStereoMeter; 5],
@@ -341,6 +343,7 @@ impl SharedMeterBank {
             master: AtomicStereoMeter::new(),
             stream: AtomicStereoMeter::new(),
             stream_running: AtomicBool::new(false),
+            stream_error_seq: AtomicU64::new(0),
             stream_sends: [
                 AtomicStereoMeter::new(),
                 AtomicStereoMeter::new(),

@@ -7,7 +7,7 @@ use crate::state::app_settings::ThemeMode;
 use crate::state::logging;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
@@ -48,6 +48,7 @@ const TIMER_ID: usize = 1;
 static LAST_MENU_CLOSE: AtomicU64 = AtomicU64::new(0);
 static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static STATE_NOTIFY: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -140,7 +141,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             };
             let app = tray.app_handle();
             match button {
-                MouseButton::Left => crate::show_or_recreate_main_window(app),
+                MouseButton::Left => crate::request_open_main_window(app),
                 MouseButton::Right => open_menu(app, rect, position),
                 _ => {}
             }
@@ -182,7 +183,16 @@ fn badged_icon(base: &tauri::image::Image<'_>, all_muted: bool) -> tauri::image:
     tauri::image::Image::new_owned(rgba, w as u32, h as u32)
 }
 
-/// Keeps the tray icon and tooltip in step with the mute state, whoever changed it.
+/// Wakes the tray icon/tooltip watcher and any open tray menu after mute/scene changes.
+pub fn notify_state_changed() {
+    if let Ok(mut gen) = STATE_NOTIFY.0.lock() {
+        *gen = gen.wrapping_add(1);
+        STATE_NOTIFY.1.notify_all();
+    }
+    notify_menu_changed();
+}
+
+/// Keeps the tray icon and tooltip in step with the mute state, woken by `notify_state_changed()`.
 fn spawn_state_watch(app: AppHandle) {
     let base = app
         .default_window_icon()
@@ -193,26 +203,38 @@ fn spawn_state_watch(app: AppHandle) {
     };
     let _ = std::thread::Builder::new().name("tray-state".into()).spawn(move || {
         let mut shown: Option<(bool, bool)> = None;
+        let mut seen_gen = 0u64;
         loop {
-            std::thread::sleep(Duration::from_millis(700));
-            let Some(state) = app.try_state::<AppState>() else {
-                continue;
-            };
-            let now = (state.is_all_muted(), state.is_mic_muted());
-            if shown == Some(now) {
-                continue;
+            if crate::QUIT_REQUESTED.load(Ordering::Acquire) {
+                return;
             }
-            let Some(tray) = app.tray_by_id(TRAY_ID) else {
-                return; // the tray is gone: the app is quitting
+            if let Some(state) = app.try_state::<AppState>() {
+                let now = (state.is_all_muted(), state.is_mic_muted());
+                if shown != Some(now) {
+                    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+                        return; // the tray is gone: the app is quitting
+                    };
+                    let (icon, tip) = match now {
+                        (true, _) => (Some(badged_icon(&base, true)), "Stellars — all channels muted"),
+                        (false, true) => (Some(badged_icon(&base, false)), "Stellars — microphone muted"),
+                        (false, false) => (Some(base.clone()), TOOLTIP_ACTIVE),
+                    };
+                    let _ = tray.set_icon(icon);
+                    let _ = tray.set_tooltip(Some(tip));
+                    shown = Some(now);
+                }
+            }
+
+            let Ok(mut guard) = STATE_NOTIFY.0.lock() else {
+                return;
             };
-            let (icon, tip) = match now {
-                (true, _) => (Some(badged_icon(&base, true)), "Stellars — all channels muted"),
-                (false, true) => (Some(badged_icon(&base, false)), "Stellars — microphone muted"),
-                (false, false) => (Some(base.clone()), TOOLTIP_ACTIVE),
-            };
-            let _ = tray.set_icon(icon);
-            let _ = tray.set_tooltip(Some(tip));
-            shown = Some(now);
+            while *guard == seen_gen && !crate::QUIT_REQUESTED.load(Ordering::Acquire) {
+                guard = match STATE_NOTIFY.1.wait(guard) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+            }
+            seen_gen = *guard;
         }
     });
 }
@@ -366,12 +388,16 @@ fn system_prefers_light() -> bool {
     err.0 == 0 && val != 0
 }
 
-fn resolve_palette(theme: ThemeMode) -> Palette {
-    palette_for(match theme {
+pub(crate) fn is_light_theme(theme: ThemeMode) -> bool {
+    match theme {
         ThemeMode::Light => true,
         ThemeMode::Dark => false,
         ThemeMode::System => system_prefers_light(),
-    })
+    }
+}
+
+fn resolve_palette(theme: ThemeMode) -> Palette {
+    palette_for(is_light_theme(theme))
 }
 
 /// Reads the live state the menu depends on.

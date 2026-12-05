@@ -66,6 +66,7 @@ impl StreamOutput {
         let mut output = Self { captures: BTreeMap::new(), commands, gain, include_mic, mic_post_fader,
             channel_gains, stop, thread: None, error };
         output.update(cfg);
+        meters.stream_error_seq.fetch_add(1, Ordering::Release);
         // Never fall back to a default endpoint: the user must explicitly choose a cable.
         if let Some(endpoint) = cfg.output_device_id.clone() {
             let gain = Arc::clone(&output.gain);
@@ -74,23 +75,28 @@ impl StreamOutput {
             let stop = Arc::clone(&output.stop);
             let error = Arc::clone(&output.error);
             let thread_error = Arc::clone(&error);
+            let thread_meters = Arc::clone(&meters);
             match thread::Builder::new().name("stellars-stream-output".into()).spawn(move || {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     let mut index = 0;
                     let priority = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index).ok();
-                    if let Err(message) = render(&endpoint, receiver, mic, &gain, &include_mic, &channel_gains, &meters, &stop) {
+                    if let Err(message) = render(&endpoint, receiver, mic, &gain, &include_mic, &channel_gains, &thread_meters, &stop) {
                         if let Ok(mut err) = thread_error.lock() { *err = Some(message); }
+                        thread_meters.stream_error_seq.fetch_add(1, Ordering::Release);
                     }
-                    meters.stream_running.store(false, Ordering::Release);
-                    meters.stream.update_from_interleaved(&[0.0; 2]);
-                    meters.stream.set_lufs(crate::dsp::meter::SILENCE_LUFS);
+                    thread_meters.stream_running.store(false, Ordering::Release);
+                    thread_meters.stream.update_from_interleaved(&[0.0; 2]);
+                    thread_meters.stream.set_lufs(crate::dsp::meter::SILENCE_LUFS);
                     if let Some(priority) = priority { let _ = AvRevertMmThreadCharacteristics(priority); }
                     CoUninitialize();
                 }
             }) {
                 Ok(thread) => output.thread = Some(thread),
-                Err(err) => { if let Ok(mut error) = error.lock() { *error = Some(err.to_string()); } }
+                Err(err) => {
+                    if let Ok(mut error) = error.lock() { *error = Some(err.to_string()); }
+                    meters.stream_error_seq.fetch_add(1, Ordering::Release);
+                }
             }
         }
         output

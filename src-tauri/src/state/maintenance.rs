@@ -60,6 +60,7 @@ impl AppState {
         };
         engine.update_bus_volume_mute(BusId::Mic, volume, !muted, pre_gain);
         self.persist_config(&engine);
+        crate::tray::notify_state_changed();
         !muted
     }
 

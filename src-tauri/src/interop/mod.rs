@@ -1,8 +1,10 @@
 pub mod autostart;
 pub mod cables;
 pub mod default_device;
+pub mod device_notify;
 pub mod endpoint_volume;
 pub mod foreground;
+pub mod hotkeys;
 pub mod loopback;
 pub mod policy;
 pub mod sessions;
