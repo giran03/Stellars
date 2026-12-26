@@ -266,6 +266,34 @@ impl NoiseSuppressionConfig {
     }
 }
 
+/// Stereo reverb (Freeverb-style) with pre-delay.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReverbConfig {
+    pub enabled: bool,
+    pub mix: f32,
+    pub room_size: f32,
+    pub damping: f32,
+    pub pre_delay_ms: f32,
+}
+
+impl Default for ReverbConfig {
+    fn default() -> Self {
+        Self { enabled: false, mix: 0.25, room_size: 0.5, damping: 0.4, pre_delay_ms: 15.0 }
+    }
+}
+
+impl ReverbConfig {
+    pub fn normalized(mut self) -> Self {
+        let finite = |v: f32, lo: f32, hi: f32, fallback: f32| if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+        self.mix = finite(self.mix, 0.0, 1.0, 0.25);
+        self.room_size = finite(self.room_size, 0.0, 1.0, 0.5);
+        self.damping = finite(self.damping, 0.0, 1.0, 0.4);
+        self.pre_delay_ms = finite(self.pre_delay_ms, 0.0, 100.0, 15.0);
+        self
+    }
+}
+
 /// Automatically lowers `targets` while any of the `triggers` is louder than `threshold_db`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -327,6 +355,8 @@ pub struct BusConfig {
     pub de_esser: DeEsserConfig,
     #[serde(rename = "noiseSuppression", default)]
     pub noise_suppression: NoiseSuppressionConfig,
+    #[serde(default)]
+    pub reverb: ReverbConfig,
     #[serde(rename = "preGainDb", default)]
     pub pre_gain_db: f32,
     #[serde(default = "default_one")]
@@ -380,6 +410,7 @@ impl BusConfig {
             limiter: LimiterConfig::default(),
             de_esser: DeEsserConfig::default(),
             noise_suppression: NoiseSuppressionConfig::default(),
+            reverb: ReverbConfig::default(),
             pre_gain_db: 0.0,
             volume: 1.0,
             pan: 0.0,
@@ -394,6 +425,7 @@ impl BusConfig {
         self.limiter = self.limiter.normalized();
         self.de_esser = self.de_esser.normalized();
         self.noise_suppression = self.noise_suppression.normalized();
+        self.reverb = self.reverb.normalized();
         while self.eq_bands.len() < 10 {
             let idx = self.eq_bands.len();
             self.eq_bands.push(EqBandConfig::default_for_band(idx));

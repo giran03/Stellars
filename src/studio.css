@@ -84,6 +84,9 @@ body::-webkit-scrollbar,
 .route-card-select .studio-select-trigger{width:100%!important;height:auto!important;min-height:36px!important;padding:9px 12px!important}
 .route-hint{font-size:9.5px;line-height:1.55;color:#a99db9;margin:0;margin-top:auto;overflow-wrap:anywhere}
 .route-hint.conflict{color:#ffc4d7}
+.route-hint.warn{color:#edc990}
+.route-warn-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.route-fix-btn{flex-shrink:0;padding:4px 9px;font-size:9.5px}
 .free-cable{display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid #ffffff0d}
 .free-cable-text{font-size:9.5px;line-height:1.55;color:#c9bfd9;margin:0;overflow-wrap:anywhere}
 .free-cable-text strong{color:#e9e2f5;font-weight:600}

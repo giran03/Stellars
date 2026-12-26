@@ -57,6 +57,18 @@ export interface NoiseSuppressionConfig {
   engine?: "fast" | "high";
 }
 
+export interface ReverbConfig {
+  enabled: boolean;
+  /** 0 = dry, 1 = full wet. */
+  mix: number;
+  /** 0 = tight room, 1 = large hall. */
+  roomSize: number;
+  /** 0 = bright, 1 = dark/damped tail. */
+  damping: number;
+  /** Delay before the reverb tail starts (0–100 ms). */
+  preDelayMs: number;
+}
+
 export interface DuckingConfig {
   enabled: boolean;
   triggers: BusId[];
@@ -70,6 +82,7 @@ export interface DuckingConfig {
 export const DEFAULT_LIMITER: LimiterConfig = { enabled: false, ceilingDb: -1, releaseMs: 80 };
 export const DEFAULT_DE_ESSER: DeEsserConfig = { enabled: false, frequency: 6000, thresholdDb: -30, maxReductionDb: 6 };
 export const DEFAULT_NOISE_SUPPRESSION: NoiseSuppressionConfig = { enabled: false, strength: 1, engine: "fast" };
+export const DEFAULT_REVERB: ReverbConfig = { enabled: false, mix: 0.25, roomSize: 0.5, damping: 0.4, preDelayMs: 15 };
 export const DEFAULT_DUCKING: DuckingConfig = {
   enabled: false,
   triggers: ["Chat"],
@@ -85,6 +98,7 @@ export interface BusConfig {
   limiter?: LimiterConfig;
   deEsser?: DeEsserConfig;
   noiseSuppression?: NoiseSuppressionConfig;
+  reverb?: ReverbConfig;
   preGainDb: number;
   volume: number;
   muted: boolean;

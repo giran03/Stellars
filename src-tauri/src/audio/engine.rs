@@ -8,6 +8,7 @@ use crate::dsp::dynamics::{AtomicDynamicsParams, DynamicsProcessor};
 use crate::dsp::eq_bank::{EqBank, EqBankControl};
 use crate::dsp::extras::{AtomicExtrasParams, BusExtras};
 use crate::dsp::meter::{AllBusMetersPayload, LufsMeter, SharedMeterBank};
+use crate::dsp::reverb::{AtomicReverbParams, Reverb};
 use crate::interop::loopback::{standard_float32_stereo_format, ProcessLoopbackWorker};
 use crate::interop::policy::{reset_pid_to_default_endpoint, route_pid_to_dummy_sink};
 use crate::interop::sessions::{
@@ -16,7 +17,7 @@ use crate::interop::sessions::{
 };
 use crate::state::config::{
     BusConfig, BusId, CompressorConfig, DeEsserConfig, DuckingConfig, EqBandConfig, LimiterConfig,
-    NoiseGateConfig, NoiseSuppressionConfig, RouterConfig,
+    NoiseGateConfig, NoiseSuppressionConfig, ReverbConfig, RouterConfig,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::BTreeMap;
@@ -203,6 +204,7 @@ struct RealTimeBusStrip {
     eq: EqBank,
     dynamics: DynamicsProcessor,
     extras: BusExtras,
+    reverb: Reverb,
 }
 
 impl RealTimeBusStrip {
@@ -227,6 +229,7 @@ impl RealTimeBusStrip {
         self.eq.process_interleaved(interleaved_stereo);
         self.extras.process_de_esser(interleaved_stereo);
         self.dynamics.process_interleaved(interleaved_stereo);
+        self.reverb.process(interleaved_stereo);
     }
 
     /// `[gate, compressor, de-esser, limiter]` gain reduction (dB) from the last block.
@@ -258,6 +261,7 @@ struct BusControlHandle {
     eq_ctrl: EqBankControl,
     dynamics_params: Arc<AtomicDynamicsParams>,
     extras_params: Arc<AtomicExtrasParams>,
+    reverb_params: Arc<AtomicReverbParams>,
 }
 
 enum RenderThreadCommand {
@@ -391,12 +395,14 @@ impl AudioRouterEngine {
                 &bus_cfg.de_esser,
                 &bus_cfg.noise_suppression,
             );
+            let (reverb, reverb_params) = Reverb::new(&bus_cfg.reverb);
 
             let strip = RealTimeBusStrip {
                 scalars: Arc::clone(&scalars),
                 eq,
                 dynamics,
                 extras,
+                reverb,
             };
 
             bus_controls.insert(
@@ -406,6 +412,7 @@ impl AudioRouterEngine {
                     eq_ctrl,
                     dynamics_params,
                     extras_params,
+                    reverb_params,
                 },
             );
 
@@ -732,6 +739,20 @@ impl AudioRouterEngine {
         }
     }
 
+    pub fn update_bus_reverb(&self, bus: BusId, reverb: ReverbConfig) {
+        let reverb = reverb.normalized();
+        if let Ok(mut cfg) = self.config.lock() {
+            if let Some(b) = cfg.buses.get_mut(&bus) {
+                b.reverb = reverb;
+            }
+        }
+        if let Ok(ctrls) = self.bus_controls.lock() {
+            if let Some(ctrl) = ctrls.get(&bus) {
+                ctrl.reverb_params.update(&reverb);
+            }
+        }
+    }
+
     pub fn update_ducking(&self, ducking: DuckingConfig) {
         let ducking = ducking.normalized();
         self.duck_params.update(&ducking);
@@ -787,6 +808,7 @@ impl AudioRouterEngine {
                 }
                 self.update_bus_dynamics(bus, b.noise_gate, b.compressor);
                 self.update_bus_extras(bus, b.limiter, b.de_esser, b.noise_suppression);
+                self.update_bus_reverb(bus, b.reverb);
             }
         }
         self.set_chat_mix(target.chat_mix_balance);
@@ -993,12 +1015,8 @@ impl AudioRouterEngine {
                 proc_info.assigned_bus = Some(bus.as_str().to_string());
                 proc_info.is_routed = true;
             } else {
-                // A known game goes to Game; anything else to Aux.
-                let target = if crate::state::game_exes::is_game_exe(&proc_info.exe_name) {
-                    BusId::Game
-                } else {
-                    BusId::Aux
-                };
+                // Route known Chat, Media and Game apps to their matching bus; everything else to Aux.
+                let target = crate::state::game_exes::default_bus_for_exe(&proc_info.exe_name);
                 if self
                     .assign_process_to_bus(proc_info.pid, Some(proc_info.exe_name.clone()), target)
                     .is_ok()

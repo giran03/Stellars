@@ -28,6 +28,7 @@
     type DuckingConfig,
     type LimiterConfig,
     type NoiseSuppressionConfig,
+    type ReverbConfig,
     type ActiveAudioProcess,
     type AllBusMetersPayload,
     type AudioEndpointInfo,
@@ -947,6 +948,13 @@
     } catch {}
   }
 
+  async function handleReverb(bus: BusId, reverb: ReverbConfig) {
+    config.buses[bus] = { ...config.buses[bus], reverb };
+    try {
+      await invoke("set_bus_reverb", { bus, reverb });
+    } catch {}
+  }
+
   async function handleProcessVolume(exeName: string, volume: number) {
     const key = exeName.toLowerCase();
     const next = { ...(config.processVolumes ?? {}) };
@@ -1133,14 +1141,32 @@
     }
   }
 
-  async function handleStreamChange(stream: StreamConfig): Promise<boolean> {
-    if (streamSaving) return false;
-    streamError = null;
-    const conflicts = [config.masterOutputDeviceId, config.dummySinkDeviceId, config.virtualMicOutputDeviceId];
-    if ((stream.enabled && !stream.outputDeviceId) || (stream.outputDeviceId && conflicts.includes(stream.outputDeviceId))) {
-      streamError = "Choose a separate streaming cable, distinct from your other outputs.";
-      return false;
+  function isStreamMixCableName(name: string): boolean {
+    const l = name.toLowerCase();
+    return l.includes("stellars") && l.includes("cable") && (l.includes("stream mix in") || l.includes("hi-fi"));
+  }
+
+  function findAlternativeSilentSink(excludeId: string): AudioEndpointInfo | null {
+    let best: { ep: AudioEndpointInfo; rank: number } | null = null;
+    for (const ep of endpoints) {
+      if (ep.flow !== "Render" || ep.isDefault) continue;
+      if (ep.id === excludeId || ep.id === config.masterOutputDeviceId || ep.id === config.virtualMicOutputDeviceId) continue;
+      const l = ep.name.toLowerCase();
+      if (l.includes("broadcast")) continue;
+      const isStellarsOrVb = (l.includes("stellars") && l.includes("cable")) || l.includes("vb-audio") || l.startsWith("cable input");
+      const rank = !isStellarsOrVb && /oculus|steam streaming|voicemeeter|vaio|sonar|virtual/.test(l)
+        ? 1
+        : !isStellarsOrVb && /hdmi|displayport|display audio|nvidia|amd high definition|digital|s\/pdif|spdif|optical/.test(l)
+          ? 2
+          : !isStellarsOrVb
+            ? 3
+            : 4;
+      if (!best || rank < best.rank) best = { ep, rank };
     }
+    return best?.ep ?? null;
+  }
+
+  async function saveStreamConfigDirect(stream: StreamConfig): Promise<boolean> {
     streamSaving = true;
     try {
       await streamChannelFlush;
@@ -1162,6 +1188,59 @@
     } finally {
       streamSaving = false;
     }
+  }
+
+  async function handleStreamChange(stream: StreamConfig): Promise<boolean> {
+    if (streamSaving) return false;
+    streamError = null;
+    const dummyId = config.dummySinkDeviceId;
+    const dummyEp = dummyId ? endpoints.find((e) => e.id === dummyId) : undefined;
+    const dummyIsStreamCable = !!dummyEp && isStreamMixCableName(dummyEp.name);
+    const streamNeedsDummy =
+      stream.enabled &&
+      !config.stream.enabled &&
+      !!dummyId &&
+      (stream.outputDeviceId === dummyId || (!stream.outputDeviceId && dummyIsStreamCable));
+
+    if (streamNeedsDummy && dummyId) {
+      const altSink = findAlternativeSilentSink(dummyId);
+      const streamCableName = dummyEp?.name ?? "Stream Mix virtual cable";
+      confirmState = {
+        open: true,
+        title: "Stream Mix cable is in use",
+        subtitle: "Silent routing sink conflict",
+        message: `${streamCableName} is currently assigned as your Silent routing sink. Auto-route it back to Stream Mix to turn Stream Mix on?`,
+        details: [
+          `Stream Mix output → ${streamCableName}`,
+          altSink
+            ? `Silent routing sink → ${altSink.name}`
+            : "Silent routing sink → None (no other spare output found)",
+        ],
+        confirmLabel: "Auto-route & enable",
+        cancelLabel: "Cancel",
+        tone: "warning",
+        icon: "route",
+        action: async () => {
+          confirmState = null;
+          await handleDevices(
+            config.masterOutputDeviceId,
+            altSink?.id ?? null,
+            config.physicalMicDeviceId,
+            config.virtualMicOutputDeviceId,
+            dummyId
+          );
+          await saveStreamConfigDirect({ ...stream, outputDeviceId: dummyId, enabled: true });
+        },
+      };
+      return false;
+    }
+
+    const conflicts = [config.masterOutputDeviceId, config.dummySinkDeviceId, config.virtualMicOutputDeviceId];
+    if ((stream.enabled && !stream.outputDeviceId) || (stream.outputDeviceId && conflicts.includes(stream.outputDeviceId))) {
+      streamError = "Choose a separate streaming cable, distinct from your other outputs.";
+      return false;
+    }
+    return saveStreamConfigDirect(stream);
   }
 
   async function refreshStreamDevices() {
@@ -1613,6 +1692,7 @@
     onRefreshProcesses={handleRefreshProcesses}
     onNotify={showToast}
     onChangeExtras={handleExtras}
+    onChangeReverb={handleReverb}
     onChangeProcessVolume={handleProcessVolume}
   >
     {#snippet streamOutput()}

@@ -9,7 +9,8 @@
     | "diagnostics"
     | "updates"
     | "advanced"
-    | "about";
+    | "about"
+    | "dev";
 </script>
 
 <script lang="ts">
@@ -23,7 +24,7 @@
   import BackupsPanel from "./BackupsPanel.svelte";
   import PresetsPanel from "./PresetsPanel.svelte";
   import MixingPanel from "./MixingPanel.svelte";
-  import { checkForUpdates, downloadUpdate, installUpdate, updateState } from "../updates.svelte";
+  import { checkForUpdates, downloadUpdate, installUpdate, simulateUpdate, updateState, type UpdateRelease } from "../updates.svelte";
   import type { ActiveAudioProcess, DuckingConfig, RouterConfig } from "../types";
   import {
     appSettings,
@@ -114,6 +115,7 @@
     { id: "updates", label: "Updates", icon: "download", hint: "Version and update checks" },
     { id: "advanced", label: "Advanced", icon: "wrench", hint: "Backups, setup, data folder and quit" },
     { id: "about", label: "About", icon: "info", hint: "Developer, support and donations" },
+    { id: "dev", label: "Dev", icon: "wrench", hint: "Developer tools and update simulation (dev mode only)" },
   ];
 
   const SHORTCUTS: { keys: string[]; action: string }[] = [
@@ -128,6 +130,36 @@
 
   let dialogEl = $state<HTMLDivElement>();
   let appVersion = $state(FALLBACK_VERSION);
+  let nativeIsDev = $state(false);
+  const isDevMode = $derived(import.meta.env.DEV || nativeIsDev);
+  const FAKE_RELEASE: UpdateRelease = {
+    version: "9.9.9",
+    setupName: "Stellars_9.9.9_x64-setup.exe",
+    notes: "Simulated update for testing\n- New Mic reverb with presets\n- Updated auto-routing game list\n- Minor stability fixes",
+    pageUrl: "https://github.com/giran03/Stellars/releases",
+  };
+  function simUpdate(kind: "idle" | "checking" | "upToDate" | "available" | "downloading" | "ready" | "installing" | "installFailed" | "failed") {
+    switch (kind) {
+      case "idle": simulateUpdate({ kind: "idle" }); break;
+      case "checking": simulateUpdate({ kind: "checking" }); break;
+      case "upToDate": simulateUpdate({ kind: "upToDate" }); break;
+      case "available": simulateUpdate({ kind: "available", release: FAKE_RELEASE }, true); break;
+      case "downloading": simulateUpdate({ kind: "downloading", version: FAKE_RELEASE.version }); break;
+      case "ready": simulateUpdate({ kind: "ready", version: FAKE_RELEASE.version }); break;
+      case "installing": simulateUpdate({ kind: "installing", version: FAKE_RELEASE.version }); break;
+      case "installFailed": simulateUpdate({ kind: "installFailed", version: FAKE_RELEASE.version, message: "Simulated installer failure (UAC cancelled)." }); break;
+      case "failed": simulateUpdate({ kind: "failed", message: "Simulated network timeout." }); break;
+    }
+    onNotify(`Simulated update state: ${kind}`);
+  }
+  async function openLogsFolder() {
+    if (!native) return;
+    try {
+      await invoke("open_logs_folder");
+    } catch (err) {
+      onNotify(`Could not open logs folder: ${String(err)}`);
+    }
+  }
   const updateStatus = $derived(updateState.status);
   let dataDir = $state<string | null>(null);
   let saveError = $state<string | null>(null);
@@ -213,8 +245,14 @@
   }
 
 
-  // Diagnostics is a support tool; Simple mode keeps everyone else's tabs.
-  const visibleTabs = $derived(appSettings.interfaceMode === "simple" ? TABS.filter((t) => t.id !== "diagnostics") : TABS);
+  // Diagnostics is a support tool; Simple mode keeps everyone else's tabs. Dev is dev-mode only.
+  const visibleTabs = $derived(
+    TABS.filter((t) => {
+      if (t.id === "dev") return isDevMode;
+      if (t.id === "diagnostics" && appSettings.interfaceMode === "simple") return false;
+      return true;
+    })
+  );
   const activeTab = $derived(visibleTabs.find((t) => t.id === tab) ?? visibleTabs[0]);
 
   $effect(() => {
@@ -375,9 +413,10 @@
     void (async () => {
       if (!native) return;
       try {
-        const info = await invoke<{ version: string; dataDir: string }>("get_app_info");
+        const info = await invoke<{ version: string; dataDir: string; isDev?: boolean }>("get_app_info");
         appVersion = info.version;
         dataDir = info.dataDir;
+        nativeIsDev = Boolean(info.isDev);
       } catch {
         /* keep fallback version */
       }
@@ -755,6 +794,72 @@
                 <button type="button" class="quiet-button" class:danger={armed === "quit"} disabled={!native} onclick={confirmQuit}>
                   <StudioIcon name="power" size={14} />
                   {armed === "quit" ? "Click again to quit" : "Quit"}
+                </button>
+              </div>
+            </div>
+
+          {:else if tab === "dev" && isDevMode}
+            <div class="settings-group">
+              <h4>Update simulation</h4>
+              <p class="settings-note">Current status: <strong>{updateStatus.kind}</strong> · In-memory only; nothing is downloaded or installed.</p>
+              <div class="update-actions" style="flex-wrap: wrap; margin-top: 10px;">
+                <button type="button" class="quiet-button" onclick={() => simUpdate("idle")}>Idle</button>
+                <button type="button" class="quiet-button" onclick={() => simUpdate("checking")}>Checking…</button>
+                <button type="button" class="quiet-button" onclick={() => simUpdate("upToDate")}>Up to date</button>
+                <button type="button" class="cable-install-button" onclick={() => simUpdate("available")}>Available (9.9.9)</button>
+                <button type="button" class="quiet-button" onclick={() => simUpdate("downloading")}>Downloading…</button>
+                <button type="button" class="quiet-button" onclick={() => simUpdate("ready")}>Ready to install</button>
+                <button type="button" class="quiet-button" onclick={() => simUpdate("installing")}>Installing…</button>
+                <button type="button" class="quiet-button" onclick={() => simUpdate("installFailed")}>Install failed</button>
+                <button type="button" class="quiet-button" onclick={() => simUpdate("failed")}>Check failed</button>
+              </div>
+              <div class="setting-row" style="margin-top: 12px;">
+                <div class="setting-copy">
+                  <strong>Jump to Updates tab</strong>
+                  <small>Preview how the simulated state renders inside Updates.</small>
+                </div>
+                <button type="button" class="quiet-button" onclick={() => (tab = "updates")}>Open Updates</button>
+              </div>
+            </div>
+            <div class="settings-group">
+              <h4>Environment</h4>
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <strong>Runtime mode</strong>
+                  <small>{native ? (nativeIsDev ? "Tauri debug build" : "Tauri release + Vite dev") : "Browser preview"} · Stellars v{appVersion}</small>
+                </div>
+              </div>
+              <div class="setting-row" class:is-disabled={!native}>
+                <div class="setting-copy">
+                  <strong>Data &amp; logs folders</strong>
+                  <small>{dataDir ?? "Desktop app only"}</small>
+                </div>
+                <div class="row-actions">
+                  <button type="button" class="quiet-button" disabled={!native} onclick={openDataFolder}>
+                    <StudioIcon name="folder" size={14} /> Data
+                  </button>
+                  <button type="button" class="quiet-button" disabled={!native} onclick={openLogsFolder}>
+                    <StudioIcon name="folder" size={14} /> Logs
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div class="settings-group">
+              <h4>UI helpers</h4>
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <strong>Test notification toast</strong>
+                  <small>Fires a sample toast through the app notification stack.</small>
+                </div>
+                <button type="button" class="quiet-button" onclick={() => onNotify("Test notification from Dev tools")}>Send toast</button>
+              </div>
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <strong>Open setup wizard</strong>
+                  <small>Launch the first-run wizard without clearing saved settings.</small>
+                </div>
+                <button type="button" class="quiet-button" onclick={onRunWizard}>
+                  <StudioIcon name="play" size={13} /> Start wizard
                 </button>
               </div>
             </div>

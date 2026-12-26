@@ -10,19 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "Stellars — Multi-Bus Audio Router",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 1024,
-        "minHeight": 700,
-        "resizable": true,
-        "decorations": false,
-        "shadow": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }

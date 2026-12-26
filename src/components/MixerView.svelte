@@ -20,10 +20,11 @@
     NoiseGateConfig,
     NoiseSuppressionConfig,
     PlaybackBusId,
+    ReverbConfig,
     RouterConfig,
     StereoMeterSnapshot,
   } from "../types";
-  import { DEFAULT_DE_ESSER, DEFAULT_LIMITER, DEFAULT_NOISE_SUPPRESSION } from "../types";
+  import { DEFAULT_DE_ESSER, DEFAULT_LIMITER, DEFAULT_NOISE_SUPPRESSION, DEFAULT_REVERB } from "../types";
   import { computeChatMixGains, getEqPresetsForBus, linearToDbString, type EqPreset } from "../dspMath";
   import EqCanvas from "./EqCanvas.svelte";
   import ChannelChain, { type StageId } from "./ChannelChain.svelte";
@@ -64,6 +65,7 @@
     onRefreshProcesses: () => void;
     onNotify: (msg: string, action?: { label: string; run: () => void }) => void;
     onChangeExtras?: (bus: BusId, limiter: LimiterConfig, deEsser: DeEsserConfig, noise: NoiseSuppressionConfig) => void;
+    onChangeReverb?: (bus: BusId, reverb: ReverbConfig) => void;
     onChangeProcessVolume?: (exeName: string, volume: number) => void;
     /** Saves new hardware devices (monitor output, microphone) from the quick picker. */
     onChangeDevices?: (masterId: string | null, dummyId: string | null, micId: string | null, virtMicId: string | null) => void | Promise<void>;
@@ -100,6 +102,7 @@
     onRefreshProcesses,
     onNotify,
     onChangeExtras,
+    onChangeReverb,
     onChangeProcessVolume,
     onChangeDevices,
     onRefreshDevices,
@@ -421,6 +424,11 @@
   const selLimiter = $derived<LimiterConfig>(selectedConfig.limiter ?? DEFAULT_LIMITER);
   const selDeEsser = $derived<DeEsserConfig>(selectedConfig.deEsser ?? DEFAULT_DE_ESSER);
   const selNoise = $derived<NoiseSuppressionConfig>(selectedConfig.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION);
+  const selReverb = $derived<ReverbConfig>(selectedConfig.reverb ?? DEFAULT_REVERB);
+
+  function changeReverb(patch: Partial<ReverbConfig>) {
+    onChangeReverb?.(selectedBus, { ...selReverb, ...patch });
+  }
 
   function changeExtras(patch: { limiter?: Partial<LimiterConfig>; deEsser?: Partial<DeEsserConfig>; noise?: Partial<NoiseSuppressionConfig> }) {
     onChangeExtras?.(
@@ -441,6 +449,7 @@
     const next = applyBundleToConfig(config.buses[bus], bundle);
     if (bundle.gate || bundle.comp) onChangeDynamics(bus, next.gate, next.comp);
     if (bundle.limiter || bundle.deEsser || bundle.noise) onChangeExtras?.(bus, next.limiter, next.deEsser, next.noise);
+    if (bundle.reverb) onChangeReverb?.(bus, next.reverb);
   }
 
   /** Applies presets or a whole recipe, with a one-click Undo in the toast. */
@@ -470,6 +479,7 @@
       case "deEsser": return changeExtras({ deEsser: { enabled: !selDeEsser.enabled } });
       case "gate": return onChangeDynamics(selectedBus, { ...selectedConfig.noiseGate, enabled: !selectedConfig.noiseGate.enabled }, selectedConfig.compressor);
       case "comp": return onChangeDynamics(selectedBus, selectedConfig.noiseGate, { ...selectedConfig.compressor, enabled: !selectedConfig.compressor.enabled });
+      case "reverb": return changeReverb({ enabled: !selReverb.enabled });
       case "limiter": return changeExtras({ limiter: { enabled: !selLimiter.enabled } });
     }
   }
@@ -1199,6 +1209,20 @@
       </div>
       <FinePresetBar section="noise" bus={selectedBus} current={allSections.noise!} {simple} open={!!openSections.noise} onToggleOpen={() => (openSections.noise = !openSections.noise)} onApply={(v, l) => applyBundle({ noise: v }, l)} {onNotify}/>
     {#if showParams("noise")}<div class="dynamics-params"><label class="dynamics-control"><span>Strength<strong>{Math.round(selNoise.strength*100)}%</strong></span><input class="horizontal-range" type="range" min="0" max="1" step="0.05" value={selNoise.strength} aria-label={`${selectedBus} noise suppression strength`} oninput={e=>changeExtras({noise:{strength:Number(e.currentTarget.value)}})}/></label></div>{/if}
+    </div>
+    {/if}
+    {#if selectedBus === 'Mic'}
+    <div class="fine-card" class:on={selReverb.enabled}>
+      <div class="dynamics-row"><span class="dynamics-icon"><StudioIcon name="wave" size={18}/></span><div><h3>Reverb</h3><p>Add natural room space to your voice.</p></div><button class="switch" class:on={selReverb.enabled} aria-pressed={selReverb.enabled} aria-label="Mic reverb" onclick={()=>changeReverb({enabled:!selReverb.enabled})}><span></span></button></div>
+      <FinePresetBar section="reverb" bus={selectedBus} current={allSections.reverb!} {simple} open={!!openSections.reverb} onToggleOpen={() => (openSections.reverb = !openSections.reverb)} onApply={(v, l) => applyBundle({ reverb: v }, l)} {onNotify}/>
+      {#if showParams("reverb")}
+      <div class="dynamics-params">
+        <label class="dynamics-control"><span>Mix<strong>{Math.round(selReverb.mix*100)}%</strong></span><input class="horizontal-range" type="range" min="0" max="1" step="0.01" value={selReverb.mix} aria-label="Mic reverb mix" oninput={e=>changeReverb({mix:Number(e.currentTarget.value)})}/></label>
+        <label class="dynamics-control"><span>Room size<strong>{Math.round(selReverb.roomSize*100)}%</strong></span><input class="horizontal-range" type="range" min="0" max="1" step="0.01" value={selReverb.roomSize} aria-label="Mic reverb room size" oninput={e=>changeReverb({roomSize:Number(e.currentTarget.value)})}/></label>
+        <label class="dynamics-control"><span>Damping<strong>{Math.round(selReverb.damping*100)}%</strong></span><input class="horizontal-range" type="range" min="0" max="1" step="0.01" value={selReverb.damping} aria-label="Mic reverb damping" oninput={e=>changeReverb({damping:Number(e.currentTarget.value)})}/></label>
+        <label class="dynamics-control"><span>Pre-delay<strong><EditableValue value={selReverb.preDelayMs} min={0} max={100} step={1} unit="ms" label="Mic reverb pre-delay" oncommit={v=>changeReverb({preDelayMs:v})}/></strong></span><input class="horizontal-range" type="range" min="0" max="100" step="1" value={selReverb.preDelayMs} aria-label="Mic reverb pre-delay" oninput={e=>changeReverb({preDelayMs:Number(e.currentTarget.value)})}/></label>
+      </div>
+      {/if}
     </div>
     {/if}
     </div>

@@ -458,20 +458,17 @@ pub(crate) fn quit_application(app: &AppHandle) {
     app.exit(0);
 }
 
-/// Applies "always on top", persisted geometry, and "start minimized to tray" before the user sees the window.
+/// Opens the main window on startup unless "start minimized to tray" is enabled, in which case
+/// no WebView2 window is created until the user opens it from the tray.
 fn apply_startup_window_settings(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let settings = state.app_settings();
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_always_on_top(settings.always_on_top);
-        restore_window_geometry(&window);
-        if settings.start_minimized {
-            let _ = window.hide();
-            state.meter_pacing.set_window_hidden(true);
-        }
+    if state.app_settings().start_minimized {
+        state.meter_pacing.set_window_hidden(true);
+        return;
     }
+    show_or_recreate_main_window(app);
 }
 
 fn start_global_hotkeys(app: AppHandle, initial: state::app_settings::GlobalHotkeys) {
@@ -726,6 +723,7 @@ fn main() {
             commands::open_backups_folder,
             commands::restore_backup,
             commands::set_bus_extras,
+            commands::set_bus_reverb,
             commands::set_ducking,
             commands::set_process_volume,
             commands::get_presets,

@@ -40,6 +40,67 @@
   const renderEndpoints = () => endpoints.filter((e) => e.flow === "Render");
   const captureEndpoints = () => endpoints.filter((e) => e.flow === "Capture");
 
+  function isNonStellarsSelected(deviceId: string | null | undefined): boolean {
+    if (!deviceId) return false;
+    const ep = endpoints.find((e) => e.id === deviceId);
+    if (!ep) return false;
+    const lower = ep.name.toLowerCase();
+    return !(lower.includes("stellars") && lower.includes("cable"));
+  }
+  const micNotStellars = $derived(isNonStellarsSelected(config.virtualMicOutputDeviceId));
+  const streamNotStellars = $derived(isNonStellarsSelected(config.stream.outputDeviceId));
+  const stellarsMicCable = $derived(
+    renderEndpoints().find((e) => {
+      const l = e.name.toLowerCase();
+      return l.includes("stellars") && l.includes("cable") && (l.includes("virtual mic in") || l.includes("virtual audio cable"));
+    }) ?? null
+  );
+  const stellarsStreamCable = $derived(
+    renderEndpoints().find((e) => {
+      const l = e.name.toLowerCase();
+      return l.includes("stellars") && l.includes("cable") && (l.includes("stream mix in") || l.includes("hi-fi"));
+    }) ?? null
+  );
+
+  function silentSinkRank(ep: AudioEndpointInfo): number | null {
+    if (ep.isDefault) return null;
+    if (ep.id === config.masterOutputDeviceId) return null;
+    if (ep.id === config.virtualMicOutputDeviceId) return null;
+    const isStreamSlot = ep.id === config.stream.outputDeviceId;
+    if (isStreamSlot && config.stream.enabled) return null;
+    const l = ep.name.toLowerCase();
+    if (l.includes("broadcast")) return null;
+    if (isStreamSlot) return 4;
+    const isStellarsOrVb = (l.includes("stellars") && l.includes("cable")) || l.includes("vb-audio") || l.startsWith("cable input");
+    if (!isStellarsOrVb && /oculus|steam streaming|voicemeeter|vaio|sonar|virtual/.test(l)) return 1;
+    if (!isStellarsOrVb && /hdmi|displayport|display audio|nvidia|amd high definition|digital|s\/pdif|spdif|optical/.test(l)) return 2;
+    if (!isStellarsOrVb) return 3;
+    return 4;
+  }
+
+  const bestSilentSink = $derived.by(() => {
+    let best: { ep: AudioEndpointInfo; rank: number } | null = null;
+    for (const ep of renderEndpoints()) {
+      const rank = silentSinkRank(ep);
+      if (rank !== null && (!best || rank < best.rank)) best = { ep, rank };
+    }
+    return best?.ep ?? null;
+  });
+
+  const canAutoPickSink = $derived(
+    !!bestSilentSink && bestSilentSink.id !== config.dummySinkDeviceId && (
+      !config.dummySinkDeviceId ||
+      cableStatus?.silentSink.status === "conflict" ||
+      cableStatus?.silentSink.status === "missing" ||
+      (bestSilentSink && (() => {
+        const cur = renderEndpoints().find((e) => e.id === config.dummySinkDeviceId);
+        const curRank = cur ? silentSinkRank(cur) : null;
+        const bestRank = silentSinkRank(bestSilentSink);
+        return curRank === null || (bestRank !== null && bestRank < curRank);
+      })())
+    )
+  );
+
   // The Windows default devices: what apps use when Stellars does not route them.
   const isCable = (name: string) => /vb-audio|cable (input|output)/i.test(name);
   const defaultOutput = $derived(endpoints.find((e) => e.flow === "Render" && e.isDefault));
@@ -283,12 +344,38 @@
           {/each}
         </StudioSelect>
       </label>
-      <p
-        class="route-hint"
-        class:conflict={cableStatus?.silentSink.status === "conflict" || cableStatus?.silentSink.status === "missing"}
-      >
-        {cableStatus?.silentSink.hint ?? "Silences raw dry app audio for Game, Chat, Media, and Aux."}
-      </p>
+      <div class="route-warn-row">
+        <p
+          class="route-hint"
+          class:conflict={cableStatus?.silentSink.status === "conflict" || cableStatus?.silentSink.status === "missing"}
+        >
+          {cableStatus?.silentSink.hint ?? "Silences raw dry app audio for Game, Chat, Media, and Aux."}
+        </p>
+        {#if canAutoPickSink && bestSilentSink}
+          {@const borrowingStream = bestSilentSink.id === config.stream.outputDeviceId}
+          <button
+            type="button"
+            class="quiet-button route-fix-btn"
+            title={borrowingStream
+              ? `Borrow ${bestSilentSink.name} from the inactive Stream Mix`
+              : `Use ${bestSilentSink.name} as the silent routing sink`}
+            onclick={() => {
+              void onChangeDevices(
+                config.masterOutputDeviceId,
+                bestSilentSink.id,
+                config.physicalMicDeviceId,
+                config.virtualMicOutputDeviceId,
+                borrowingStream ? null : config.stream.outputDeviceId
+              );
+              onNotify(
+                borrowingStream
+                  ? `Silent routing sink set to ${bestSilentSink.name} (Stream Mix unassigned)`
+                  : `Silent routing sink set to ${bestSilentSink.name}`
+              );
+            }}
+          >Auto-pick</button>
+        {/if}
+      </div>
     </div>
 
     <div class="route-card">
@@ -335,6 +422,29 @@
       >
         {cableStatus?.virtualMic.hint ?? "Feeds processed Mic (Gate + EQ + Comp) into Discord & games."}
       </p>
+      {#if micNotStellars}
+        <div class="route-warn-row" role="status">
+          <p class="route-hint warn">
+            Warning: not using the Stellars virtual audio cable. For best results, select <strong>Stellars - Virtual Mic In</strong>.
+          </p>
+          {#if stellarsMicCable}
+            <button
+              type="button"
+              class="quiet-button route-fix-btn"
+              onclick={() => {
+                void onChangeDevices(
+                  config.masterOutputDeviceId,
+                  config.dummySinkDeviceId,
+                  config.physicalMicDeviceId,
+                  stellarsMicCable.id,
+                  config.stream.outputDeviceId
+                );
+                onNotify(`Mic virtual cable routed to ${stellarsMicCable.name}`);
+              }}
+            >Auto-route</button>
+          {/if}
+        </div>
+      {/if}
     </div>
 
     <div class="route-card">
@@ -383,6 +493,29 @@
       >
         {cableStatus?.streamMix.hint ?? "Feeds independent Stream recording mix into OBS Studio."}
       </p>
+      {#if streamNotStellars}
+        <div class="route-warn-row" role="status">
+          <p class="route-hint warn">
+            Warning: not using the Stellars virtual audio cable. For best results, select <strong>Stellars - Stream Mix In</strong>.
+          </p>
+          {#if stellarsStreamCable}
+            <button
+              type="button"
+              class="quiet-button route-fix-btn"
+              onclick={() => {
+                void onChangeDevices(
+                  config.masterOutputDeviceId,
+                  config.dummySinkDeviceId,
+                  config.physicalMicDeviceId,
+                  config.virtualMicOutputDeviceId,
+                  stellarsStreamCable.id
+                );
+                onNotify(`Stream virtual cable routed to ${stellarsStreamCable.name}`);
+              }}
+            >Auto-route</button>
+          {/if}
+        </div>
+      {/if}
       {#if cableStatus?.canFreeCableForStream}
         <div class="free-cable" role="group" aria-label="Free a cable for the Stream Mix">
           <p class="free-cable-text">

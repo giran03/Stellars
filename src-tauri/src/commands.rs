@@ -22,7 +22,7 @@ use crate::state::meter_pacing::{self, MeterPacing};
 use crate::state::presets::{self, OutputProfile, PresetStore, Scene, SceneSnapshot};
 use crate::state::config::{
     BusId, CompressorConfig, DeEsserConfig, DuckingConfig, EqBandConfig, LimiterConfig,
-    NoiseGateConfig, NoiseSuppressionConfig, RouterConfig, StreamConfig,
+    NoiseGateConfig, NoiseSuppressionConfig, ReverbConfig, RouterConfig, StreamConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -1051,12 +1051,16 @@ pub struct AppInfo {
     /// True when the previous session did not end cleanly; routing was reset at startup.
     #[serde(rename = "recoveredFromCrash")]
     pub recovered_from_crash: bool,
+    /// True for debug builds (`tauri dev` / `cargo run`).
+    #[serde(rename = "isDev")]
+    pub is_dev: bool,
 }
 
 #[tauri::command]
 pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
     AppInfo {
         recovered_from_crash: state.recovered_from_crash.load(Ordering::Relaxed),
+        is_dev: cfg!(debug_assertions),
         version: env!("CARGO_PKG_VERSION").to_string(),
         data_dir: state
             .config_path
@@ -1422,6 +1426,18 @@ pub fn set_bus_extras(
 ) -> Result<(), String> {
     let engine = state.current_engine();
     engine.update_bus_extras(bus, limiter, de_esser, noise_suppression);
+    state.persist_config(&engine);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_bus_reverb(
+    state: State<'_, AppState>,
+    bus: BusId,
+    reverb: ReverbConfig,
+) -> Result<(), String> {
+    let engine = state.current_engine();
+    engine.update_bus_reverb(bus, reverb);
     state.persist_config(&engine);
     Ok(())
 }

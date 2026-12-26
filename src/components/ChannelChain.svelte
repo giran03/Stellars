@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type StageId = "noise" | "eq" | "deEsser" | "gate" | "comp" | "limiter";
+  export type StageId = "noise" | "eq" | "deEsser" | "gate" | "comp" | "reverb" | "limiter";
 </script>
 
 <script lang="ts">
@@ -124,7 +124,9 @@
   const noise = $derived(config.noiseSuppression);
   const deEsser = $derived(config.deEsser);
   const limiter = $derived(config.limiter);
+  const reverb = $derived(config.reverb);
   const hasNoise = $derived(bus === "Mic" || bus === "Chat");
+  const hasReverb = $derived(bus === "Mic");
 
   const toDb = (linear: number) => 20 * Math.log10(Math.max(linear, 1e-6));
   const fmtDb = (db: number) => `${db >= 0 ? "+" : "−"}${Math.abs(db).toFixed(1)} dB`;
@@ -148,6 +150,9 @@
     { id: "deEsser", name: "De-esser", on: !!deEsser?.enabled, toggle: true, detail: deEsser?.enabled ? "" : "Off", gr: deEsser?.enabled ? reduction.deEsserDb : undefined },
     { id: "gate", name: "Gate", on: config.noiseGate.enabled, toggle: true, detail: config.noiseGate.enabled ? "" : "Off", gr: config.noiseGate.enabled ? reduction.gateDb : undefined },
     { id: "comp", name: "Compressor", on: config.compressor.enabled, toggle: true, detail: config.compressor.enabled ? "" : "Off", gr: config.compressor.enabled ? reduction.compDb : undefined },
+    ...(hasReverb
+      ? [{ id: "reverb" as const, name: "Reverb", on: !!reverb?.enabled, toggle: true, detail: reverb?.enabled ? `${Math.round((reverb.mix ?? 0.25) * 100)}%` : "Off" }]
+      : []),
     { id: "fader", name: "Fader", on: !config.muted, toggle: false, detail: faderLabel },
     { id: "limiter", name: "Limiter", on: !!limiter?.enabled, toggle: true, detail: limiter?.enabled ? "" : "Off", gr: limiter?.enabled ? reduction.limiterDb : undefined },
   ]);

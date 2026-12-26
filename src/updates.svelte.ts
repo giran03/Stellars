@@ -28,12 +28,14 @@ const isNative = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 /** The version the user was last told about, so a notice shows once per release. */
 let announcedVersion = "";
 let started = false;
+let availableListener: ((release: UpdateRelease) => void) | null = null;
 
 /**
  * Follows the update status kept by the desktop app. `onAvailable` runs once for each new
  * version found, so the window can tell the user without them opening Settings.
  */
 export async function startUpdates(onAvailable: (release: UpdateRelease) => void): Promise<void> {
+  availableListener = onAvailable;
   if (!isNative() || started) return;
   started = true;
   const apply = (status: UpdateStatus) => {
@@ -48,6 +50,18 @@ export async function startUpdates(onAvailable: (release: UpdateRelease) => void
     apply(await invoke<UpdateStatus>("get_update_status"));
   } catch {
     /* updates unavailable right now */
+  }
+}
+
+/**
+ * Dev-only helper: pushes a fake update status into the UI without touching the network or disk.
+ */
+export function simulateUpdate(status: UpdateStatus, reannounce = true): void {
+  if (reannounce) announcedVersion = "";
+  updateState.status = status;
+  if (status.kind === "available" && status.release.version !== announcedVersion) {
+    announcedVersion = status.release.version;
+    availableListener?.(status.release);
   }
 }
 

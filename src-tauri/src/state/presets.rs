@@ -115,7 +115,7 @@ impl OutputProfile {
 }
 
 /// Kinds of sound preset a user can save (EQ curves, Fine-tune sections and whole-channel recipes).
-pub const USER_PRESET_KINDS: [&str; 7] = ["eq", "noise", "gate", "comp", "deEsser", "limiter", "recipe"];
+pub const USER_PRESET_KINDS: [&str; 8] = ["eq", "noise", "gate", "comp", "deEsser", "limiter", "reverb", "recipe"];
 const MAX_USER_PRESETS_PER_GROUP: usize = 30;
 const MAX_USER_PRESET_BYTES: usize = 16 * 1024;
 

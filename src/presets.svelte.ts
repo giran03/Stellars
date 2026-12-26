@@ -14,7 +14,7 @@ export interface OutputProfileSummary {
   masterOutputDeviceId: string | null;
 }
 
-export type UserPresetKind = "eq" | "noise" | "gate" | "comp" | "deEsser" | "limiter" | "recipe";
+export type UserPresetKind = "eq" | "noise" | "gate" | "comp" | "deEsser" | "limiter" | "reverb" | "recipe";
 
 /** A preset the user saved; `data` is shaped per kind by the interface. */
 export interface UserPreset {

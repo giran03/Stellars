@@ -432,6 +432,7 @@ arizonasunshine2.exe
 ark recode.exe
 arkascended_be.exe
 arkhamvr.exe
+arkheron.exe
 arma2.exe
 arma2oa.exe
 arma2oa_be.exe
@@ -1944,6 +1945,7 @@ deadage.exe
 deadbolt_game.exe
 deadbydaylight-egs-shipping.exe
 deadbydaylight-win64-shipping.exe
+deadbydaylight.exe
 deadcells.exe
 deadcore.exe
 deadeffect.exe
@@ -2788,6 +2790,7 @@ exoblast.exe
 exocolonist.exe
 exoddus.exe
 exodus-win64-shipping.exe
+exodus.exe
 exoprimal_beta.exe
 exorcist-win64-shipping.exe
 expeditions viking.exe
@@ -6283,6 +6286,7 @@ pesterquest.exe
 pesticide not required.exe
 pet idle.exe
 pet shop.exe
+petitplanet.exe
 pets hotel.exe
 pewdewredemption-win64-shipping.exe
 pewdiepielegendofthebrofist.exe
@@ -6544,6 +6548,7 @@ project zero deaths.exe
 project-win64-shipping.exe
 project.exe
 project64.exe
+project8.exe
 project_a-win64-shipping.exe
 project_f-win64-shipping.exe
 project_flames-win64-shipping.exe
@@ -6987,6 +6992,7 @@ rivercitygirls.exe
 rivergame-win64-shipping.exe
 rks.exe
 rks_e.exe
+rlbeta.exe
 rldb-win64-shipping.exe
 rms.exe
 roa.exe
@@ -7133,6 +7139,7 @@ russian 3d.exe
 russian life simulator.exe
 russianroulette.exe
 russiaphobia.exe
+rust.exe
 rustangelo.exe
 rustclient.exe
 rusted warfare - 64.exe
@@ -7578,8 +7585,11 @@ silence.exe
 silent still 2.exe
 silentbreath-win64-shipping.exe
 silica.exe
+silver palace.exe
 silverchains-win64-shipping.exe
 silverfish-win64-shipping.exe
+silverpalace.exe
+silverpalaceclient-win64-shipping.exe
 sim companies.exe
 simairport.exe
 simcity 4.exe
@@ -7670,6 +7680,7 @@ slashit2.exe
 slava ukraini.exe
 slavesofrome-win64-shipping.exe
 slayawaycamp.exe
+slayer-playground.exe
 slaytheprincess.exe
 slaytheprincessdemo.exe
 slaythespire.exe
@@ -7900,6 +7911,9 @@ spellbook demonslayers.exe
 spellbreak.exe
 spellcaster university.exe
 spellcasterschronicles.exe
+spellcraft-gamelab.exe
+spellcraft-live.exe
+spellcraft-staging.exe
 spellcraft.exe
 spelldisk.exe
 spellforce.exe
@@ -8134,8 +8148,10 @@ strange antiquities.exe
 strange horticulture.exe
 strangebrigade.exe
 strangecreatures-win64-shipping.exe
+stranger than heaven.exe
 stranger-win64-shipping.exe
 stranger.exe
+strangerthanheaven.exe
 stray-win64-shipping.exe
 stray.exe
 straygods-win64-shipping.exe
@@ -8550,6 +8566,8 @@ tf_goldrush_win64.exe
 tfba-win64-shipping.exe
 tfil.exe
 tfmadventures.exe
+tftclient-win64-shipping.exe
+tftclient.exe
 tgaac.exe
 th-win64-shipping.exe
 th07.exe
@@ -9996,6 +10014,8 @@ ylands.exe
 ylilwin64.exe
 ym.exe
 ymir.exe
+ymirgl-win64-shipping.exe
+ymirsteam-win64-shipping.exe
 yo_cm_client.exe
 yog-sothoth's yard.exe
 yogurt!.exe

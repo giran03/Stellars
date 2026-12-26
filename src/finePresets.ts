@@ -6,12 +6,13 @@ import type {
   LimiterConfig,
   NoiseGateConfig,
   NoiseSuppressionConfig,
+  ReverbConfig,
 } from "./types";
-import { DEFAULT_DE_ESSER, DEFAULT_LIMITER, DEFAULT_NOISE_SUPPRESSION } from "./types";
+import { DEFAULT_DE_ESSER, DEFAULT_LIMITER, DEFAULT_NOISE_SUPPRESSION, DEFAULT_REVERB } from "./types";
 
-/** The five Fine-tune sections that can have presets. */
-export type SectionId = "noise" | "gate" | "comp" | "deEsser" | "limiter";
-export const SECTION_IDS: SectionId[] = ["noise", "gate", "comp", "deEsser", "limiter"];
+/** The six Fine-tune sections that can have presets. */
+export type SectionId = "noise" | "gate" | "comp" | "deEsser" | "reverb" | "limiter";
+export const SECTION_IDS: SectionId[] = ["noise", "gate", "comp", "deEsser", "reverb", "limiter"];
 
 export type SectionValues = Record<string, number | boolean | string>;
 export type SectionBundle = Partial<Record<SectionId, SectionValues>>;
@@ -42,9 +43,11 @@ export interface Recipe {
 const VOICE: BusId[] = ["Mic", "Chat"];
 const PLAYBACK: BusId[] = ["Game", "Media", "Aux"];
 
-/** Which channels have which section (noise suppression is voice-only). */
+/** Which channels have which section (noise suppression is voice-only; reverb is mic-only). */
 export function sectionAvailable(section: SectionId, bus: BusId): boolean {
-  return section !== "noise" || bus === "Mic" || bus === "Chat";
+  if (section === "noise") return bus === "Mic" || bus === "Chat";
+  if (section === "reverb") return bus === "Mic";
+  return true;
 }
 
 export const OFF_PRESET_ID = "off";
@@ -54,6 +57,7 @@ export const SECTION_TITLES: Record<SectionId, string> = {
   gate: "Noise gate",
   comp: "Compressor",
   deEsser: "De-esser",
+  reverb: "Reverb",
   limiter: "Limiter",
 };
 
@@ -80,6 +84,13 @@ export const SECTION_PRESETS: Record<SectionId, SectionPreset[]> = {
     { id: "deess_light", name: "Light", description: "Takes the edge off sharp \u201cs\u201d sounds.", buses: ["Mic", "Chat", "Media"], values: { enabled: true, frequency: 6500, thresholdDb: -26, maxReductionDb: 4 } },
     { id: "deess_normal", name: "Normal", description: "Softens harsh \u201cs\u201d and \u201ct\u201d sounds. Good for most voices.", buses: ["Mic", "Chat", "Media"], values: { enabled: true, frequency: 6000, thresholdDb: -30, maxReductionDb: 6 } },
     { id: "deess_strong", name: "Strong", description: "For very sharp voices or bright microphones.", buses: ["Mic", "Chat", "Media"], values: { enabled: true, frequency: 5500, thresholdDb: -36, maxReductionDb: 9 } },
+  ],
+  reverb: [
+    { id: "reverb_subtle", name: "Subtle", description: "A hint of warmth so your voice never sounds dry or flat.", buses: ["Mic"], values: { enabled: true, mix: 0.12, roomSize: 0.25, damping: 0.65, preDelayMs: 8 } },
+    { id: "reverb_room", name: "Small room", description: "Natural studio-booth space. Good for talking and streaming.", buses: ["Mic"], values: { enabled: true, mix: 0.22, roomSize: 0.4, damping: 0.5, preDelayMs: 12 } },
+    { id: "reverb_studio", name: "Warm studio", description: "Smooth, rounded tail that sits behind your voice.", buses: ["Mic"], values: { enabled: true, mix: 0.3, roomSize: 0.55, damping: 0.45, preDelayMs: 20 } },
+    { id: "reverb_hall", name: "Hall", description: "Wide, spacious echo for singing, storytelling or dramatic moments.", buses: ["Mic"], values: { enabled: true, mix: 0.45, roomSize: 0.8, damping: 0.3, preDelayMs: 30 } },
+    { id: "reverb_cathedral", name: "Cathedral", description: "Big, lush reverb tail for fun effects and ambient vocals.", buses: ["Mic"], values: { enabled: true, mix: 0.6, roomSize: 0.95, damping: 0.2, preDelayMs: 45 } },
   ],
   limiter: [
     { id: "limiter_safe", name: "Safety", description: "Stops sudden peaks from distorting. You will not hear it working.", values: { enabled: true, ceilingDb: -1, releaseMs: 80 } },
@@ -116,6 +127,7 @@ export function readSection(section: SectionId, cfg: BusConfig): SectionValues {
     case "limiter": return { ...((cfg.limiter ?? DEFAULT_LIMITER) as LimiterConfig) };
     case "deEsser": return { ...((cfg.deEsser ?? DEFAULT_DE_ESSER) as DeEsserConfig) };
     case "noise": return { ...((cfg.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION) as NoiseSuppressionConfig) };
+    case "reverb": return { ...((cfg.reverb ?? DEFAULT_REVERB) as ReverbConfig) };
   }
 }
 
@@ -168,6 +180,7 @@ export function applyBundleToConfig(cfg: BusConfig, bundle: SectionBundle): {
   limiter: LimiterConfig;
   deEsser: DeEsserConfig;
   noise: NoiseSuppressionConfig;
+  reverb: ReverbConfig;
 } {
   return {
     gate: { ...cfg.noiseGate, ...(bundle.gate ?? {}) } as NoiseGateConfig,
@@ -175,5 +188,6 @@ export function applyBundleToConfig(cfg: BusConfig, bundle: SectionBundle): {
     limiter: { ...(cfg.limiter ?? DEFAULT_LIMITER), ...(bundle.limiter ?? {}) } as LimiterConfig,
     deEsser: { ...(cfg.deEsser ?? DEFAULT_DE_ESSER), ...(bundle.deEsser ?? {}) } as DeEsserConfig,
     noise: { ...(cfg.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION), ...(bundle.noise ?? {}) } as NoiseSuppressionConfig,
+    reverb: { ...(cfg.reverb ?? DEFAULT_REVERB), ...(bundle.reverb ?? {}) } as ReverbConfig,
   };
 }
