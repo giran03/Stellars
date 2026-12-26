@@ -11,6 +11,18 @@ All notable changes to Stellars are recorded here, newest version first.
 
 ---
 
+## [1.0.7] - in development
+
+### Added
+
+### Changed
+
+### Fixed
+
+### Removed
+
+---
+
 ## [1.0.6] - 2026-12-26
 
 ### Added
