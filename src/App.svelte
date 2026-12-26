@@ -18,6 +18,12 @@
   import TitleBar from "./components/TitleBar.svelte";
   import { getCachedConfig, getCachedEndpoints, saveCachedRouterState } from "./routerCache";
   import { appSettings, isNativeApp, loadAppSettings, updateAppSettings } from "./appSettings.svelte";
+  import {
+    clearLastStreamCableId,
+    findBestSilentSink,
+    getLastStreamCableId,
+    isStreamMixCableName,
+  } from "./audioRouting";
   import { startUpdates } from "./updates.svelte";
   import { loadPresets } from "./presets.svelte";
   import { ALL_EQ_PRESETS, getEqPresetsForBus, type EqPreset } from "./dspMath";
@@ -1141,29 +1147,26 @@
     }
   }
 
-  function isStreamMixCableName(name: string): boolean {
-    const l = name.toLowerCase();
-    return l.includes("stellars") && l.includes("cable") && (l.includes("stream mix in") || l.includes("hi-fi"));
-  }
+  const streamCableBorrowed = $derived.by(() => {
+    if (config.stream.enabled || !config.dummySinkDeviceId) return false;
+    if (config.stream.outputDeviceId === config.dummySinkDeviceId) return true;
+    if (!config.stream.outputDeviceId) {
+      if (getLastStreamCableId() === config.dummySinkDeviceId) return true;
+      const ep = endpoints.find((e) => e.id === config.dummySinkDeviceId);
+      return !!ep && isStreamMixCableName(ep.name);
+    }
+    return false;
+  });
 
   function findAlternativeSilentSink(excludeId: string): AudioEndpointInfo | null {
-    let best: { ep: AudioEndpointInfo; rank: number } | null = null;
-    for (const ep of endpoints) {
-      if (ep.flow !== "Render" || ep.isDefault) continue;
-      if (ep.id === excludeId || ep.id === config.masterOutputDeviceId || ep.id === config.virtualMicOutputDeviceId) continue;
-      const l = ep.name.toLowerCase();
-      if (l.includes("broadcast")) continue;
-      const isStellarsOrVb = (l.includes("stellars") && l.includes("cable")) || l.includes("vb-audio") || l.startsWith("cable input");
-      const rank = !isStellarsOrVb && /oculus|steam streaming|voicemeeter|vaio|sonar|virtual/.test(l)
-        ? 1
-        : !isStellarsOrVb && /hdmi|displayport|display audio|nvidia|amd high definition|digital|s\/pdif|spdif|optical/.test(l)
-          ? 2
-          : !isStellarsOrVb
-            ? 3
-            : 4;
-      if (!best || rank < best.rank) best = { ep, rank };
-    }
-    return best?.ep ?? null;
+    return findBestSilentSink(
+      endpoints,
+      new Set<string | null | undefined>([
+        excludeId,
+        config.masterOutputDeviceId,
+        config.virtualMicOutputDeviceId,
+      ])
+    );
   }
 
   async function saveStreamConfigDirect(stream: StreamConfig): Promise<boolean> {
@@ -1195,7 +1198,8 @@
     streamError = null;
     const dummyId = config.dummySinkDeviceId;
     const dummyEp = dummyId ? endpoints.find((e) => e.id === dummyId) : undefined;
-    const dummyIsStreamCable = !!dummyEp && isStreamMixCableName(dummyEp.name);
+    const dummyIsStreamCable =
+      !!dummyEp && (isStreamMixCableName(dummyEp.name) || getLastStreamCableId() === dummyId);
     const streamNeedsDummy =
       stream.enabled &&
       !config.stream.enabled &&
@@ -1229,6 +1233,7 @@
             config.virtualMicOutputDeviceId,
             dummyId
           );
+          clearLastStreamCableId();
           await saveStreamConfigDirect({ ...stream, outputDeviceId: dummyId, enabled: true });
         },
       };
@@ -1702,6 +1707,7 @@
         reservedOutputs={[config.masterOutputDeviceId, config.dummySinkDeviceId, config.virtualMicOutputDeviceId]}
         cableInstalling={cableInstalling}
         {streamMonitoring}
+        conflictWarning={streamCableBorrowed}
         onToggleStreamMonitoring={handleToggleStreamMonitoring}
         onInstallOrRepairCables={() => handleInstallOrRepairCables(false)}
         onSave={handleStreamChange} onRefreshDevices={refreshStreamDevices} />

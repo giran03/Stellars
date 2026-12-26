@@ -1031,17 +1031,6 @@
     text-transform: uppercase;
     color: var(--text-muted);
   }
-  .soon-badge {
-    margin-left: 8px;
-    padding: 2px 7px;
-    border-radius: 5px;
-    font-size: 9px;
-    letter-spacing: 0.04em;
-    color: #edc990;
-    background: #edc99018;
-    text-transform: none;
-  }
-  .placeholder-note { margin: 0 0 8px; }
   .settings-note { margin: 6px 0 0; font-size: 10.5px; color: var(--text-muted); }
 
   .setting-row {

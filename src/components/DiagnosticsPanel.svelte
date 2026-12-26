@@ -298,7 +298,7 @@
 
     <section class="diag-section" aria-label="Log">
       <h4>Recent log</h4>
-      <pre class="log" tabindex="0">{logLines.length ? logLines.join("\n") : "No log entries yet."}</pre>
+      <pre class="log" role="region" aria-label="Recent log" tabindex="0">{logLines.length ? logLines.join("\n") : "No log entries yet."}</pre>
     </section>
 
     <div class="diag-actions">

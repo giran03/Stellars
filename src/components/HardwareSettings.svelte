@@ -3,6 +3,14 @@
   import { invoke } from "@tauri-apps/api/core";
   import StudioIcon from "./StudioIcon.svelte";
   import StudioSelect from "./StudioSelect.svelte";
+  import {
+    findBestSilentSink,
+    isMicCableName,
+    isStellarsCableName,
+    isStreamMixCableName,
+    setLastStreamCableId,
+    silentSinkRank,
+  } from "../audioRouting";
   import type { AudioEndpointInfo, RouterConfig, VirtualCableStatusPayload } from "../types";
 
   interface Props {
@@ -44,62 +52,71 @@
     if (!deviceId) return false;
     const ep = endpoints.find((e) => e.id === deviceId);
     if (!ep) return false;
-    const lower = ep.name.toLowerCase();
-    return !(lower.includes("stellars") && lower.includes("cable"));
+    return !isStellarsCableName(ep.name);
   }
   const micNotStellars = $derived(isNonStellarsSelected(config.virtualMicOutputDeviceId));
   const streamNotStellars = $derived(isNonStellarsSelected(config.stream.outputDeviceId));
-  const stellarsMicCable = $derived(
-    renderEndpoints().find((e) => {
-      const l = e.name.toLowerCase();
-      return l.includes("stellars") && l.includes("cable") && (l.includes("virtual mic in") || l.includes("virtual audio cable"));
-    }) ?? null
-  );
-  const stellarsStreamCable = $derived(
-    renderEndpoints().find((e) => {
-      const l = e.name.toLowerCase();
-      return l.includes("stellars") && l.includes("cable") && (l.includes("stream mix in") || l.includes("hi-fi"));
-    }) ?? null
+  const stellarsMicCable = $derived(renderEndpoints().find((e) => isMicCableName(e.name)) ?? null);
+  const stellarsStreamCable = $derived(renderEndpoints().find((e) => isStreamMixCableName(e.name)) ?? null);
+
+  const inactiveStreamId = $derived(!config.stream.enabled ? config.stream.outputDeviceId : null);
+  const sinkExclusions = $derived(
+    new Set<string | null | undefined>([
+      config.masterOutputDeviceId,
+      config.virtualMicOutputDeviceId,
+      config.stream.enabled ? config.stream.outputDeviceId : null,
+    ])
   );
 
-  function silentSinkRank(ep: AudioEndpointInfo): number | null {
-    if (ep.isDefault) return null;
-    if (ep.id === config.masterOutputDeviceId) return null;
-    if (ep.id === config.virtualMicOutputDeviceId) return null;
-    const isStreamSlot = ep.id === config.stream.outputDeviceId;
-    if (isStreamSlot && config.stream.enabled) return null;
-    const l = ep.name.toLowerCase();
-    if (l.includes("broadcast")) return null;
-    if (isStreamSlot) return 4;
-    const isStellarsOrVb = (l.includes("stellars") && l.includes("cable")) || l.includes("vb-audio") || l.startsWith("cable input");
-    if (!isStellarsOrVb && /oculus|steam streaming|voicemeeter|vaio|sonar|virtual/.test(l)) return 1;
-    if (!isStellarsOrVb && /hdmi|displayport|display audio|nvidia|amd high definition|digital|s\/pdif|spdif|optical/.test(l)) return 2;
-    if (!isStellarsOrVb) return 3;
-    return 4;
-  }
+  const bestSilentSink = $derived(findBestSilentSink(endpoints, sinkExclusions, inactiveStreamId));
 
-  const bestSilentSink = $derived.by(() => {
-    let best: { ep: AudioEndpointInfo; rank: number } | null = null;
-    for (const ep of renderEndpoints()) {
-      const rank = silentSinkRank(ep);
-      if (rank !== null && (!best || rank < best.rank)) best = { ep, rank };
-    }
-    return best?.ep ?? null;
+  const canAutoPickSink = $derived.by(() => {
+    if (!bestSilentSink || bestSilentSink.id === config.dummySinkDeviceId) return false;
+    if (!config.dummySinkDeviceId) return true;
+    if (cableStatus?.silentSink.status === "conflict" || cableStatus?.silentSink.status === "missing") return true;
+    const cur = renderEndpoints().find((e) => e.id === config.dummySinkDeviceId);
+    const curRank = cur ? silentSinkRank(cur, sinkExclusions, inactiveStreamId) : null;
+    const bestRank = silentSinkRank(bestSilentSink, sinkExclusions, inactiveStreamId);
+    return curRank === null || (bestRank !== null && bestRank < curRank);
   });
 
-  const canAutoPickSink = $derived(
-    !!bestSilentSink && bestSilentSink.id !== config.dummySinkDeviceId && (
-      !config.dummySinkDeviceId ||
-      cableStatus?.silentSink.status === "conflict" ||
-      cableStatus?.silentSink.status === "missing" ||
-      (bestSilentSink && (() => {
-        const cur = renderEndpoints().find((e) => e.id === config.dummySinkDeviceId);
-        const curRank = cur ? silentSinkRank(cur) : null;
-        const bestRank = silentSinkRank(bestSilentSink);
-        return curRank === null || (bestRank !== null && bestRank < curRank);
-      })())
-    )
+  const fixableCount = $derived(
+    (micNotStellars && stellarsMicCable ? 1 : 0) +
+    (streamNotStellars && stellarsStreamCable ? 1 : 0) +
+    (canAutoPickSink && bestSilentSink ? 1 : 0)
   );
+
+  function fixAllRouting() {
+    const nextMic = micNotStellars && stellarsMicCable ? stellarsMicCable.id : config.virtualMicOutputDeviceId;
+    const nextStream = streamNotStellars && stellarsStreamCable ? stellarsStreamCable.id : config.stream.outputDeviceId;
+    let nextSink = config.dummySinkDeviceId;
+    let finalStream = nextStream;
+    const nextExclusions = new Set<string | null | undefined>([
+      config.masterOutputDeviceId,
+      nextMic,
+      nextStream,
+    ]);
+    const safeBestSink = findBestSilentSink(endpoints, nextExclusions, null);
+    if (safeBestSink) {
+      nextSink = safeBestSink.id;
+    } else if (nextSink && (nextSink === nextMic || nextSink === finalStream)) {
+      // Never leave a conflict between Silent Sink and an active virtual cable.
+      nextSink = null;
+    }
+    if (!safeBestSink && !config.stream.enabled && bestSilentSink && bestSilentSink.id === config.stream.outputDeviceId && bestSilentSink.id !== nextMic && bestSilentSink.id !== nextStream) {
+      setLastStreamCableId(bestSilentSink.id);
+      nextSink = bestSilentSink.id;
+      finalStream = null;
+    }
+    void onChangeDevices(
+      config.masterOutputDeviceId,
+      nextSink,
+      config.physicalMicDeviceId,
+      nextMic,
+      finalStream
+    );
+    onNotify("Routing updated to recommended devices");
+  }
 
   // The Windows default devices: what apps use when Stellars does not route them.
   const isCable = (name: string) => /vb-audio|cable (input|output)/i.test(name);
@@ -207,6 +224,17 @@
         <StudioIcon name="route" size={14} />
         {cableAutoRouting ? "Routing…" : "Auto-route 3 slots"}
       </button>
+      {#if fixableCount >= 2}
+        <button
+          type="button"
+          class="cable-install-button"
+          data-tooltip="Apply all suggested routing fixes at once"
+          onclick={fixAllRouting}
+        >
+          <StudioIcon name="check" size={14} />
+          Fix all routing ({fixableCount})
+        </button>
+      {/if}
       <button type="button" class="quiet-button" aria-label="Refresh audio devices" onclick={() => onRefreshDevices?.()}>
         <StudioIcon name="reset" size={13} />
         Refresh
@@ -360,6 +388,7 @@
               ? `Borrow ${bestSilentSink.name} from the inactive Stream Mix`
               : `Use ${bestSilentSink.name} as the silent routing sink`}
             onclick={() => {
+              if (borrowingStream) setLastStreamCableId(bestSilentSink.id);
               void onChangeDevices(
                 config.masterOutputDeviceId,
                 bestSilentSink.id,

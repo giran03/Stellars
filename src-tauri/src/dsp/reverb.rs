@@ -125,6 +125,7 @@ struct ReverbChannel {
     allpasses: [AllpassFilter; 4],
     pre_delay: Box<[f32]>,
     pre_idx: usize,
+    pre_delay_smooth: f32,
 }
 
 impl ReverbChannel {
@@ -142,6 +143,7 @@ impl ReverbChannel {
             allpasses,
             pre_delay: vec![0.0; MAX_PRE_DELAY_SAMPLES].into_boxed_slice(),
             pre_idx: 0,
+            pre_delay_smooth: 0.0,
         }
     }
 
@@ -154,18 +156,26 @@ impl ReverbChannel {
         }
         self.pre_delay.fill(0.0);
         self.pre_idx = 0;
+        self.pre_delay_smooth = 0.0;
     }
 
     #[inline]
-    fn process(&mut self, input: f32, pre_delay_samples: usize, feedback: f32, damp1: f32, damp2: f32) -> f32 {
-        let delayed = if pre_delay_samples == 0 {
+    fn process(&mut self, input: f32, pre_delay_samples: f32, feedback: f32, damp1: f32, damp2: f32) -> f32 {
+        // Smooth pre-delay changes with linear interpolation to prevent clicks during live drags.
+        self.pre_delay_smooth += (pre_delay_samples - self.pre_delay_smooth) * 0.002;
+        let delay = self.pre_delay_smooth.clamp(0.0, (MAX_PRE_DELAY_SAMPLES - 2) as f32);
+        let delayed = if delay < 0.5 && pre_delay_samples < 0.5 {
             input
         } else {
-            let read_idx = (self.pre_idx + MAX_PRE_DELAY_SAMPLES - pre_delay_samples) % MAX_PRE_DELAY_SAMPLES;
-            let out = self.pre_delay[read_idx];
+            let n = MAX_PRE_DELAY_SAMPLES;
+            let d0 = delay.floor() as usize;
+            let frac = delay - d0 as f32;
+            let r0 = (self.pre_idx + n - d0) % n;
+            let r1 = (self.pre_idx + n - d0 - 1) % n;
+            let out = self.pre_delay[r0] * (1.0 - frac) + self.pre_delay[r1] * frac;
             self.pre_delay[self.pre_idx] = input;
             self.pre_idx += 1;
-            if self.pre_idx >= MAX_PRE_DELAY_SAMPLES {
+            if self.pre_idx >= n {
                 self.pre_idx = 0;
             }
             out
@@ -222,7 +232,7 @@ impl Reverb {
         }
         let room = load_f32(&self.params.room_size);
         let damp = load_f32(&self.params.damping);
-        let pre_delay = self.params.pre_delay_samples.load(Ordering::Relaxed) as usize;
+        let pre_delay = self.params.pre_delay_samples.load(Ordering::Relaxed) as f32;
 
         // Map 0..1 room size to stable feedback range 0.70..0.955.
         let feedback = 0.70 + room * 0.255;

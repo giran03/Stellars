@@ -87,6 +87,12 @@ body::-webkit-scrollbar,
 .route-hint.warn{color:#edc990}
 .route-warn-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .route-fix-btn{flex-shrink:0;padding:4px 9px;font-size:9.5px}
+.app-mute-btn{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;min-width:20px;padding:0;border:0;border-radius:5px;background:transparent;color:#a99db9;cursor:pointer}
+.app-mute-btn:hover{background:#ffffff12;color:#f4f3f7}
+.app-mute-btn.muted{color:#f08c7f}
+.finetune-tools{display:inline-flex;align-items:center;gap:6px;margin-left:auto}
+.finetune-tool-btn{padding:4px 9px;font-size:10px;min-height:26px}
+.finetune-tool-btn.active{border-color:var(--card-accent,var(--accent));color:var(--card-accent,var(--accent))}
 .free-cable{display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid #ffffff0d}
 .free-cable-text{font-size:9.5px;line-height:1.55;color:#c9bfd9;margin:0;overflow-wrap:anywhere}
 .free-cable-text strong{color:#e9e2f5;font-weight:600}
@@ -760,6 +766,8 @@ body.has-active-modal .studio {
 body.has-active-modal .modal-backdrop,
 body.has-active-modal .category-modal,
 body.has-active-modal .confirm-modal,
+body.has-active-modal .mixer-backdrop,
+body.has-active-modal .mixer-modal,
 body.has-active-modal .studio-select-menu,
 body.has-active-modal .studio-tooltip {
   pointer-events: auto !important;

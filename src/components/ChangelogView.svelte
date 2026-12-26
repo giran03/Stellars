@@ -62,6 +62,7 @@
     </button>
   </div>
 
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div class="changelog-scroll" role="region" aria-label="Change log" tabindex="0">
     {#each blocks as block, i (i)}
       {#if block.kind === "release"}

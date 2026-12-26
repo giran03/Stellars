@@ -11,15 +11,32 @@ All notable changes to Stellars are recorded here, newest version first.
 
 ---
 
-## [1.0.6] - in development
+## [1.0.6] - 2026-12-26
 
 ### Added
 
+- Pop-out **App volume mixer** modal in App routing (shows up to 6 vertical channel strips with horizontal drag/wheel scrolling, bus filters, search, editable percentages, double-click to reset, mute toggles, and **Reset all**).
+- Stereo Reverb for the Microphone channel (Mix, Room size, Damping, Pre-delay) with 5 built-in presets (Subtle, Small room, Warm studio, Hall, Cathedral), custom user presets, and a toggleable Reverb stage in the channel chain.
+- Built-in default auto-routing for known Chat apps (Discord, TeamSpeak, Zoom, Teams, Slack, Telegram, etc.) and Media apps (Spotify, VLC, MPC, mpv, Apple Music, etc.), plus 20 newly detected games added to the Game auto-routing list.
+- Warning and one-click **Auto-route** button on the Mic and Stream virtual cable cards when a non-Stellars virtual cable is selected.
+- Ranked **Auto-pick** button on the Silent routing sink card (prefers unused non-Stellars virtual devices, then spare HDMI/digital outputs, then other physical outputs, and can borrow the Stream Mix cable while Stream Mix is off).
+- Warning dialog with **Auto-route & enable** when turning Stream Mix on while its cable is currently assigned to the Silent routing sink, plus an amber indicator dot on the Stream toggle.
+- **Fix all routing** button in Audio settings when multiple routing suggestions are available.
+- Per-app quick mute toggle beside the volume slider in App routing.
+- **Save A/B** compare toggle and **Reset FX** button (with one-click Undo) in the Fine-tune header.
+- Expanded/collapsed Fine-tune sections are now remembered across restarts.
+
 ### Changed
+
+- Entering a number above a slider's maximum in manual input now accepts it and automatically clamps to the maximum value.
+- Stream Mix remembers the last-used cable when borrowed as the Silent routing sink so turning Stream Mix back on restores it cleanly.
 
 ### Fixed
 
-### Removed
+- Starting Stellars minimized to tray no longer spawns background WebView2 processes until the window is opened from the tray.
+- Fixed potential audio clicks/zipper noise when dragging Reverb Pre-delay live.
+- Fixed **Fix all routing** potentially introducing a conflict between the Silent routing sink and an active virtual cable.
+- Fixed inverted A/B compare label in Fine-tune and skipped unchanged EQ bands when toggling snapshots.
 
 ---
 

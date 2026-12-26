@@ -34,6 +34,7 @@
   import { appSettings, isNativeApp } from "../appSettings.svelte";
   import { applyBundleToConfig, readAllSections, type SectionBundle, type SectionId } from "../finePresets";
   import CategoryAppsModal from "./CategoryAppsModal.svelte";
+  import AppVolumeMixerModal from "./AppVolumeMixerModal.svelte";
 
   interface Props {
     native?: boolean;
@@ -110,6 +111,7 @@
 
   // Quick device picker (monitor output / microphone), opened from the buttons on those controls.
   let devicePicker = $state<'output' | 'input' | null>(null);
+  let volumeMixerOpen = $state(false);
   function pickDevice(id: string | null) {
     if (devicePicker === 'output') void onChangeDevices?.(id, config.dummySinkDeviceId, config.physicalMicDeviceId, config.virtualMicOutputDeviceId);
     else if (devicePicker === 'input') void onChangeDevices?.(config.masterOutputDeviceId, config.dummySinkDeviceId, id, config.virtualMicOutputDeviceId);
@@ -440,9 +442,64 @@
   }
 
   const simple = $derived(appSettings.interfaceMode === "simple");
-  let openSections = $state<Record<string, boolean>>({});
+  const OPEN_SECTIONS_KEY = "stellars.openFineSections";
+  let openSections = $state<Record<string, boolean>>((() => {
+    try {
+      const raw = localStorage.getItem(OPEN_SECTIONS_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+  })());
+  $effect(() => {
+    try { localStorage.setItem(OPEN_SECTIONS_KEY, JSON.stringify($state.snapshot(openSections))); } catch {}
+  });
   const showParams = (id: SectionId) => !simple || !!openSections[id];
   const allSections = $derived(readAllSections(selectedConfig, selectedBus));
+
+  // A/B comparison snapshot per bus (EQ + all Fine-tune sections).
+  // `active` is the slot currently being heard; `stored` holds the other slot to swap back to.
+  let abSnapshots = $state<Partial<Record<BusId, { active: "A" | "B"; bundle: SectionBundle; eq: EqBandConfig[] }>>>({});
+  function eqBandsEqual(a: EqBandConfig, b: EqBandConfig): boolean {
+    return a.enabled === b.enabled && a.type === b.type && a.freq === b.freq && a.gainDb === b.gainDb && a.q === b.q;
+  }
+  function toggleAbCompare() {
+    const bus = selectedBus;
+    const curBundle = readAllSections(config.buses[bus], bus);
+    const curEq = config.buses[bus].eqBands.map((b) => ({ ...b }));
+    const saved = abSnapshots[bus];
+    if (!saved) {
+      abSnapshots = { ...abSnapshots, [bus]: { active: "B", bundle: curBundle, eq: curEq } };
+      onNotify?.(`${bus}: Saved A — editing B (click A/B to compare)`);
+      return;
+    }
+    const nextActive: "A" | "B" = saved.active === "A" ? "B" : "A";
+    abSnapshots = { ...abSnapshots, [bus]: { active: nextActive, bundle: curBundle, eq: curEq } };
+    commitBundle(bus, saved.bundle);
+    saved.eq.forEach((band, idx) => {
+      if (!curEq[idx] || !eqBandsEqual(curEq[idx], band)) onChangeEqBand(bus, idx, band);
+    });
+    onNotify?.(`${bus}: Listening to ${nextActive}`);
+  }
+  function resetBusEffects() {
+    const bus = selectedBus;
+    const bundle: SectionBundle = {};
+    for (const key of Object.keys(allSections) as SectionId[]) {
+      bundle[key] = { ...allSections[key], enabled: false };
+    }
+    applyBundle(bundle, `${bus} effects turned off`);
+  }
+
+  // Per-app quick mute toggle remembering previous non-zero volume.
+  let savedAppVolumes: Record<string, number> = {};
+  function toggleAppMute(exeName: string) {
+    const key = exeName.toLowerCase();
+    const cur = appVolume(exeName);
+    if (cur <= 0.001) {
+      onChangeProcessVolume?.(exeName, savedAppVolumes[key] ?? 1);
+    } else {
+      savedAppVolumes[key] = cur;
+      onChangeProcessVolume?.(exeName, 0);
+    }
+  }
 
   /** Sends a bundle of section values to the engine with the existing per-section commands. */
   function commitBundle(bus: BusId, bundle: SectionBundle) {
@@ -1149,6 +1206,13 @@
             onclick={() => setPoolView('icons')}
           ><StudioIcon name="grid" size={13} /></button>
         </div>
+        <button
+          type="button"
+          class="icon-button"
+          aria-label="Open app volume mixer"
+          data-tooltip="App volume mixer"
+          onclick={() => (volumeMixerOpen = true)}
+        ><StudioIcon name="external" size={16} /></button>
         <button class="icon-button" aria-label="Refresh audio apps" data-tooltip="Refresh audio apps" onclick={onRefreshProcesses}><StudioIcon name="reset" size={16}/></button>
       </div>
     </div>
@@ -1165,7 +1229,7 @@
         </div>
       {/if}
       <div class="app-list" class:app-list-icons={poolTab !== 'rules' && poolView === 'icons'}>{#if poolTab==='rules'}{#each Object.entries(config.processRoutingRules).filter(([exe])=>exe.toLowerCase().includes(processSearch.toLowerCase())) as [exe,bus]}<div class="app-row rule-row"><StudioIcon name="route" size={17}/><div class="app-details"><strong>{exe}</strong><span>Auto-route · {bus}</span></div><button class="icon-button" aria-label={`Remove ${exe} routing rule`} onclick={()=>onRemoveRoutingRule(exe)}><StudioIcon name="close" size={14}/></button></div>{:else}<div class="empty-state"><strong>No saved routes</strong><p>All apps are currently auto-routed to Aux.</p></div>{/each}
-      {:else}{#each filteredPoolProcesses() as proc (proc.pid)}{@const effectiveBus = proc.assignedBus ?? 'Aux'}{#if poolView === 'icons'}<div class="app-icon-tile" class:is-being-dragged={draggedProc?.pid===proc.pid} class:just-routed={recentlyRoutedPid===proc.pid} role="group" aria-label={proc.displayName} data-tooltip={`${proc.displayName} · ${effectiveBus}${proc.pid !== 0 ? ` · ${volumeLabel(appVolume(proc.exeName))} · Right-click for volume` : ''}`} draggable="true" onpointerdown={e=>onPointerDownProcess(e,proc,'pool')} ondragstart={e=>onDragStartProcess(e,proc,'pool')} ondragend={onDragEndProcess} oncontextmenu={e=>openIconVolumeMenu(e,proc)}><AppIcon {proc} size={32} color={BUS_COLORS[effectiveBus]} /><button type="button" class="app-icon-bus" style={`color:${BUS_COLORS[effectiveBus]}`} aria-label={`${proc.displayName} routed to ${effectiveBus}. Click to cycle bus`} onpointerdown={e=>e.stopPropagation()} onclick={()=>cycleProcessBus(proc,effectiveBus)}>{effectiveBus[0]}</button><span class="app-icon-name">{proc.displayName}</span></div>{:else}<div class="app-row" class:is-being-dragged={draggedProc?.pid===proc.pid} class:just-routed={recentlyRoutedPid===proc.pid} role="group" aria-label={proc.displayName} draggable="true" onpointerdown={e=>onPointerDownProcess(e,proc,'pool')} ondragstart={e=>onDragStartProcess(e,proc,'pool')} ondragend={onDragEndProcess}><AppIcon {proc} size={30} color={BUS_COLORS[effectiveBus]} /><div class="app-details"><strong title={proc.displayName}>{proc.displayName}</strong><span title={proc.exeName}>{proc.exeName} · {proc.pid === 0 ? 'System' : proc.pid}</span>{#if proc.pid !== 0}<label class="app-volume" onpointerdown={e=>e.stopPropagation()} draggable="true" ondragstart={e=>{e.preventDefault();e.stopPropagation();}}><span class="sr-only">{proc.displayName} volume</span><input class="horizontal-range" type="range" min="0" max="1.5" step="0.01" value={appVolume(proc.exeName)} aria-label={`${proc.displayName} volume`} aria-valuetext={volumeLabel(appVolume(proc.exeName))} data-tooltip={`App volume: ${volumeLabel(appVolume(proc.exeName))}. Double-click to reset.`} oninput={e=>onChangeProcessVolume?.(proc.exeName,Number(e.currentTarget.value))} ondblclick={()=>onChangeProcessVolume?.(proc.exeName,1)}/><em onpointerdown={e=>e.stopPropagation()}><EditableValue value={Math.round(appVolume(proc.exeName)*100)} min={0} max={150} step={1} unit="%" label={`${proc.displayName} volume`} display={volumeLabel(appVolume(proc.exeName))} oncommit={v=>onChangeProcessVolume?.(proc.exeName,v/100)}/></em></label>{/if}</div><label class="route-select" style={`color:${BUS_COLORS[effectiveBus]}`}><span class="sr-only">Route {proc.displayName}</span><StudioSelect value={effectiveBus} onchange={e=>routeSelection(proc,e.currentTarget.value)}>{#each PLAYBACK_BUSES as bus}<option>{bus}</option>{/each}</StudioSelect><StudioIcon name="down" size={11}/></label></div>{/if}{:else}<div class="empty-state"><StudioIcon name="search" size={25}/><strong>{processSearch?'No apps found':'No auto-Aux apps'}</strong><p>{processSearch?'Try another name or executable.':'New audio apps automatically route to Aux.'}</p><button class="quiet-button" onclick={()=>{processSearch='';poolTab='all';}}>Show all apps</button></div>{/each}{/if}</div>
+      {:else}{#each filteredPoolProcesses() as proc (proc.pid)}{@const effectiveBus = proc.assignedBus ?? 'Aux'}{#if poolView === 'icons'}<div class="app-icon-tile" class:is-being-dragged={draggedProc?.pid===proc.pid} class:just-routed={recentlyRoutedPid===proc.pid} role="group" aria-label={proc.displayName} data-tooltip={`${proc.displayName} · ${effectiveBus}${proc.pid !== 0 ? ` · ${volumeLabel(appVolume(proc.exeName))} · Right-click for volume` : ''}`} draggable="true" onpointerdown={e=>onPointerDownProcess(e,proc,'pool')} ondragstart={e=>onDragStartProcess(e,proc,'pool')} ondragend={onDragEndProcess} oncontextmenu={e=>openIconVolumeMenu(e,proc)}><AppIcon {proc} size={32} color={BUS_COLORS[effectiveBus]} /><button type="button" class="app-icon-bus" style={`color:${BUS_COLORS[effectiveBus]}`} aria-label={`${proc.displayName} routed to ${effectiveBus}. Click to cycle bus`} onpointerdown={e=>e.stopPropagation()} onclick={()=>cycleProcessBus(proc,effectiveBus)}>{effectiveBus[0]}</button><span class="app-icon-name">{proc.displayName}</span></div>{:else}<div class="app-row" class:is-being-dragged={draggedProc?.pid===proc.pid} class:just-routed={recentlyRoutedPid===proc.pid} role="group" aria-label={proc.displayName} draggable="true" onpointerdown={e=>onPointerDownProcess(e,proc,'pool')} ondragstart={e=>onDragStartProcess(e,proc,'pool')} ondragend={onDragEndProcess}><AppIcon {proc} size={30} color={BUS_COLORS[effectiveBus]} /><div class="app-details"><strong title={proc.displayName}>{proc.displayName}</strong><span title={proc.exeName}>{proc.exeName} · {proc.pid === 0 ? 'System' : proc.pid}</span>{#if proc.pid !== 0}<label class="app-volume" onpointerdown={e=>e.stopPropagation()} draggable="true" ondragstart={e=>{e.preventDefault();e.stopPropagation();}}><button type="button" class="app-mute-btn" class:muted={appVolume(proc.exeName)<=0.001} aria-label={appVolume(proc.exeName)<=0.001 ? `Unmute ${proc.displayName}` : `Mute ${proc.displayName}`} aria-pressed={appVolume(proc.exeName)<=0.001} data-tooltip={appVolume(proc.exeName)<=0.001 ? `Unmute ${proc.displayName}` : `Mute ${proc.displayName}`} onclick={(e)=>{e.preventDefault();toggleAppMute(proc.exeName);}}><StudioIcon name={appVolume(proc.exeName)<=0.001 ? "mute" : "volume"} size={12}/></button><span class="sr-only">{proc.displayName} volume</span><input class="horizontal-range" type="range" min="0" max="1.5" step="0.01" value={appVolume(proc.exeName)} aria-label={`${proc.displayName} volume`} aria-valuetext={volumeLabel(appVolume(proc.exeName))} data-tooltip={`App volume: ${volumeLabel(appVolume(proc.exeName))}. Double-click to reset.`} oninput={e=>onChangeProcessVolume?.(proc.exeName,Number(e.currentTarget.value))} ondblclick={()=>onChangeProcessVolume?.(proc.exeName,1)}/><em onpointerdown={e=>e.stopPropagation()}><EditableValue value={Math.round(appVolume(proc.exeName)*100)} min={0} max={150} step={1} unit="%" label={`${proc.displayName} volume`} display={volumeLabel(appVolume(proc.exeName))} oncommit={v=>onChangeProcessVolume?.(proc.exeName,v/100)}/></em></label>{/if}</div><label class="route-select" style={`color:${BUS_COLORS[effectiveBus]}`}><span class="sr-only">Route {proc.displayName}</span><StudioSelect value={effectiveBus} onchange={e=>routeSelection(proc,e.currentTarget.value)}>{#each PLAYBACK_BUSES as bus}<option>{bus}</option>{/each}</StudioSelect><StudioIcon name="down" size={11}/></label></div>{/if}{:else}<div class="empty-state"><StudioIcon name="search" size={25}/><strong>{processSearch?'No apps found':'No auto-Aux apps'}</strong><p>{processSearch?'Try another name or executable.':'New audio apps automatically route to Aux.'}</p><button class="quiet-button" onclick={()=>{processSearch='';poolTab='all';}}>Show all apps</button></div>{/each}{/if}</div>
     </div>
     <div class="routing-tip"><StudioIcon name="info" size={15}/><p>New apps automatically route to Aux. Drag an app onto a channel or choose a bus to reassign.</p></div><div class="routing-footer"><span><span class="status-dot"></span>{processes.length} apps routed</span><span>{native?'Live sessions':'Preview data'}</span></div>
   </section>
@@ -1173,7 +1237,7 @@
   <div id="stream" class="stream-slot">{@render streamOutput?.()}</div>
   <div id="equalizer" class="live-eq-slot"><EqCanvas bus={selectedBus} bands={selectedConfig.eqBands} accentColor={BUS_COLORS[selectedBus]} onUpdateBand={(idx,band)=>onChangeEqBand(selectedBus,idx,band)} onResetFlat={()=>onResetEqFlat(selectedBus)} onResetDefaults={()=>onResetEqDefaults?.(selectedBus)} onToggleGlobalEq={(enabled)=>onToggleEqGlobal?.(selectedBus,enabled)} onApplyPreset={p=>onApplyEqPreset(selectedBus,p)}/><ChannelChain bus={selectedBus} config={selectedConfig} meter={meterForBus(selectedBus)} accentColor={BUS_COLORS[selectedBus]} {native} onToggle={toggleStage}/></div>
   <section id="finetune" class="dynamics panel" aria-label={`${selectedBus} dynamics`} style={`--card-accent:${BUS_COLORS[selectedBus]}`}>
-    <div class="section-heading"><h2>Fine-tune</h2><ModeSwitch/><span style={`color:${BUS_COLORS[selectedBus]}`}>{selectedBus}</span></div>
+    <div class="section-heading"><h2>Fine-tune</h2><ModeSwitch/><div class="finetune-tools"><button type="button" class="quiet-button finetune-tool-btn" class:active={!!abSnapshots[selectedBus]} data-tooltip={abSnapshots[selectedBus] ? "Swap between A and B sound snapshots" : "Save current EQ & effects as snapshot A for comparison"} onclick={toggleAbCompare}>{abSnapshots[selectedBus] ? `A/B: ${abSnapshots[selectedBus]?.active}` : "Save A/B"}</button><button type="button" class="quiet-button finetune-tool-btn" data-tooltip={`Turn off all Fine-tune effects on ${selectedBus} (with Undo)`} onclick={resetBusEffects}>Reset FX</button></div><span style={`color:${BUS_COLORS[selectedBus]}`}>{selectedBus}</span></div>
     <QuickSetup bus={selectedBus} current={allSections} {simple} onApply={applyBundle} {onNotify}/>
     <div class="fine-grid" use:masonry>
     <div class="fine-card" class:on={selectedConfig.noiseGate.enabled}>
@@ -1228,6 +1292,14 @@
     </div>
   </section>
 </div>
+
+<AppVolumeMixerModal
+  open={volumeMixerOpen}
+  {processes}
+  processVolumes={config.processVolumes}
+  onClose={() => (volumeMixerOpen = false)}
+  onChangeVolume={(exeName, volume) => onChangeProcessVolume?.(exeName, volume)}
+/>
 
 {#if iconVolumeMenu}
   {@const menuProc = iconVolumeMenu.proc}
